@@ -66,7 +66,7 @@ pub struct TableInfo {
     insert_clock_stmt: RefCell<Option<ManagedStmt>>,
     update_clock_stmt: RefCell<Option<ManagedStmt>>,
     mark_locally_deleted_stmt: RefCell<Option<ManagedStmt>>,
-    move_non_sentinels_stmt: RefCell<Option<ManagedStmt>>,
+    move_non_pk_col_stmt: RefCell<Option<ManagedStmt>>,
     mark_locally_created_stmt: RefCell<Option<ManagedStmt>>,
     maybe_mark_locally_reinserted_stmt: RefCell<Option<ManagedStmt>>,
     cl_cache: BTreeMap<i64, i64>,
@@ -503,28 +503,11 @@ impl TableInfo {
         Ok(self.mark_locally_deleted_stmt.try_borrow()?)
     }
 
-    #[allow(dead_code)]
-    pub fn get_move_non_sentinels_stmt(
-        &self,
-        db: *mut sqlite3,
-    ) -> Result<Ref<Option<ManagedStmt>>, ResultCode> {
-        if self.move_non_sentinels_stmt.try_borrow()?.is_none() {
-            let sql = format!(
-              "UPDATE OR REPLACE \"{table_name}__crsql_clock\" SET key = ? WHERE key = ? AND col_name != '{sentinel}'",
-              table_name = crate::util::escape_ident(&self.tbl_name),
-              sentinel = crate::c::DELETE_SENTINEL,
-            );
-            let ret = db.prepare_v3(&sql, sqlite::PREPARE_PERSISTENT)?;
-            *self.move_non_sentinels_stmt.try_borrow_mut()? = Some(ret);
-        }
-        Ok(self.move_non_sentinels_stmt.try_borrow()?)
-    }
-
     pub fn get_move_non_pk_col_stmt(
         &self,
         db: *mut sqlite3,
     ) -> Result<Ref<Option<ManagedStmt>>, ResultCode> {
-        if self.move_non_sentinels_stmt.try_borrow()?.is_none() {
+        if self.move_non_pk_col_stmt.try_borrow()?.is_none() {
             // Incrementing col_version is especially important for the case where we
             // are updating to a currently existing pk, so that the columns
             // from the old pk can override the ones from the new at a node
@@ -542,9 +525,9 @@ impl TableInfo {
                 table_name = crate::util::escape_ident(&self.tbl_name),
             );
             let ret = db.prepare_v3(&sql, sqlite::PREPARE_PERSISTENT)?;
-            *self.move_non_sentinels_stmt.try_borrow_mut()? = Some(ret);
+            *self.move_non_pk_col_stmt.try_borrow_mut()? = Some(ret);
         }
-        Ok(self.move_non_sentinels_stmt.try_borrow()?)
+        Ok(self.move_non_pk_col_stmt.try_borrow()?)
     }
 
     pub fn get_mark_locally_created_stmt(
@@ -725,6 +708,8 @@ impl TableInfo {
         stmt.take();
         let mut stmt = self.col_version_stmt.try_borrow_mut()?;
         stmt.take();
+        let mut stmt = self.col_site_id_stmt.try_borrow_mut()?;
+        stmt.take();
         let mut stmt = self.merge_pk_only_insert_stmt.try_borrow_mut()?;
         stmt.take();
         let mut stmt = self.merge_delete_stmt.try_borrow_mut()?;
@@ -735,7 +720,7 @@ impl TableInfo {
         stmt.take();
         let mut stmt = self.mark_locally_deleted_stmt.try_borrow_mut()?;
         stmt.take();
-        let mut stmt = self.move_non_sentinels_stmt.try_borrow_mut()?;
+        let mut stmt = self.move_non_pk_col_stmt.try_borrow_mut()?;
         stmt.take();
         let mut stmt = self.mark_locally_created_stmt.try_borrow_mut()?;
         stmt.take();
@@ -868,6 +853,16 @@ impl Drop for ColumnInfo {
     }
 }
 
+/**
+ * Finds the table info for `table_name`. SQLite matches identifiers ASCII-case-insensitively,
+ * so `Foo` and `foo` name the same table whichever spelling crsql_as_crr was given.
+ */
+pub fn find_table_info_index(table_infos: &[TableInfo], table_name: &str) -> Option<usize> {
+    table_infos
+        .iter()
+        .position(|t| t.tbl_name.eq_ignore_ascii_case(table_name))
+}
+
 #[no_mangle]
 pub extern "C" fn crsql_init_table_info_vec(ext_data: *mut crsql_ExtData) {
     let vec: Vec<TableInfo> = vec![];
@@ -887,11 +882,8 @@ pub extern "C" fn crsql_ensure_table_infos_are_up_to_date(
     ext_data: *mut crsql_ExtData,
     err: *mut *mut c_char,
 ) -> c_int {
-    let already_updated = unsafe { (*ext_data).updatedTableInfosThisTx == 1 };
-    if already_updated {
-        return ResultCode::OK as c_int;
-    }
-
+    // Always consult the schema version: a crsql_as_crr / crsql_commit_alter (or a rollback of
+    // one) can happen after the first write of a transaction.
     let schema_changed =
         unsafe { crsql_fetchPragmaSchemaVersion(db, ext_data, TABLE_INFO_SCHEMA_VERSION) };
 
@@ -951,11 +943,17 @@ fn pull_all_table_infos(
 
     let mut ret = vec![];
     for name in clock_table_names {
-        ret.push(pull_table_info(
-            db,
-            &name[0..(name.len() - "__crsql_clock".len())],
-            err,
-        )?)
+        let table_name = match name.strip_suffix("__crsql_clock") {
+            Some(table_name) => table_name,
+            None => continue,
+        };
+        let table_info = pull_table_info(db, table_name, err)?;
+        // A clock table whose base table was dropped (or that never belonged to a CRR) has no
+        // primary key to track. Skip it so it doesn't break crsql_changes for every other table.
+        if table_info.pks.is_empty() {
+            continue;
+        }
+        ret.push(table_info)
     }
 
     Ok(ret)
@@ -972,11 +970,13 @@ pub fn pull_table_info(
     table: &str,
     err: *mut *mut c_char,
 ) -> Result<TableInfo, ResultCode> {
-    let sql = format!("SELECT count(*) FROM pragma_table_info('{table}')");
-    let columns_len = match db.prepare_v2(&sql).and_then(|stmt| {
-        stmt.step()?;
-        stmt.column_int(0).to_usize().ok_or(ResultCode::ERROR)
-    }) {
+    let columns_len = match db
+        .prepare_v2("SELECT count(*) FROM pragma_table_info(?)")
+        .and_then(|stmt| {
+            stmt.bind_text(1, table, sqlite::Destructor::STATIC)?;
+            stmt.step()?;
+            stmt.column_int(0).to_usize().ok_or(ResultCode::ERROR)
+        }) {
         Ok(count) => count,
         Err(code) => {
             err.set(&format!("Failed to find columns for crr -- {table}"));
@@ -984,13 +984,12 @@ pub fn pull_table_info(
         }
     };
 
-    let sql = format!(
-        "SELECT \"cid\", \"name\", \"pk\"
-         FROM pragma_table_info('{table}') ORDER BY cid ASC"
-    );
-    let column_infos = match db.prepare_v2(&sql) {
+    let sql = "SELECT \"cid\", \"name\", \"pk\"
+         FROM pragma_table_info(?) ORDER BY cid ASC";
+    let column_infos = match db.prepare_v2(sql) {
         Ok(stmt) => {
             let mut cols: Vec<ColumnInfo> = vec![];
+            stmt.bind_text(1, table, sqlite::Destructor::STATIC)?;
 
             while stmt.step()? == ResultCode::ROW {
                 cols.push(ColumnInfo {
@@ -1037,7 +1036,7 @@ pub fn pull_table_info(
         zero_clocks_on_resurrect_stmt: RefCell::new(None),
 
         mark_locally_deleted_stmt: RefCell::new(None),
-        move_non_sentinels_stmt: RefCell::new(None),
+        move_non_pk_col_stmt: RefCell::new(None),
         mark_locally_created_stmt: RefCell::new(None),
         maybe_mark_locally_reinserted_stmt: RefCell::new(None),
         combo_insert_clock_stmt: RefCell::new(None),
@@ -1053,9 +1052,10 @@ pub fn is_table_compatible(
     table: &str,
     err: *mut *mut c_char,
 ) -> Result<bool, ResultCode> {
+    let table_val = crate::util::escape_ident_as_value(table);
     // No unique indices besides primary key
     if db.count(&format!(
-        "SELECT count(*) FROM pragma_index_list('{table}')
+        "SELECT count(*) FROM pragma_index_list('{table_val}')
             WHERE \"origin\" != 'pk' AND \"unique\" = 1"
     ))? != 0
     {
@@ -1071,7 +1071,7 @@ pub fn is_table_compatible(
         // pragma_index_list does not include primary keys that alias rowid...
         // hence why we cannot use
         // `select * from pragma_index_list where origin = pk`
-        "SELECT count(*) FROM pragma_table_info('{table}')
+        "SELECT count(*) FROM pragma_table_info('{table_val}')
         WHERE \"pk\" > 0 AND \"notnull\" > 0"
     ))?;
     if valid_pks == 0 {
@@ -1084,7 +1084,7 @@ pub fn is_table_compatible(
 
     // All primary keys have to be non-nullable
     if db.count(&format!(
-        "SELECT count(*) FROM pragma_table_info('{table}') WHERE \"pk\" > 0"
+        "SELECT count(*) FROM pragma_table_info('{table_val}') WHERE \"pk\" > 0"
     ))? != valid_pks
     {
         err.set(&format!(
@@ -1112,7 +1112,7 @@ pub fn is_table_compatible(
 
     // No checked foreign key constraints
     if db.count(&format!(
-        "SELECT count(*) FROM pragma_foreign_key_list('{table}')"
+        "SELECT count(*) FROM pragma_foreign_key_list('{table_val}')"
     ))? != 0
     {
         err.set(&format!(
@@ -1124,9 +1124,11 @@ pub fn is_table_compatible(
         return Ok(false);
     }
 
-    // Check for default value or nullable
+    // Check for default value or nullable.
+    // pragma_table_info, not _xinfo: generated columns are never written to (they are not
+    // tracked as non_pks either), so their NOT NULL is not a compatibility problem.
     if db.count(&format!(
-        "SELECT count(*) FROM pragma_table_xinfo('{table}')
+        "SELECT count(*) FROM pragma_table_info('{table_val}')
         WHERE \"notnull\" = 1 AND \"dflt_value\" IS NULL AND \"pk\" = 0"
     ))? != 0
     {

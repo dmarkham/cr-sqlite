@@ -81,11 +81,23 @@ fn automigrate_impl(
 
         let migrate_result = migrate_to(local_db, &mem_db);
 
-        if let Err(_) = migrate_result {
-            local_db.exec_safe("ROLLBACK")?;
-            let mem_db_err_msg = mem_db.errmsg()?;
-            ctx.result_error(&mem_db_err_msg);
-            ctx.result_error_code(mem_db.errcode());
+        if let Err(code) = migrate_result {
+            // Most failures come from the local db. Grab its error before the rollback below
+            // clears it, and never report SQLITE_OK as the error code.
+            let (err_msg, err_code) = if local_db.errcode() != ResultCode::OK {
+                (local_db.errmsg()?, local_db.errcode())
+            } else if mem_db.errcode() != ResultCode::OK {
+                (mem_db.errmsg()?, mem_db.errcode())
+            } else {
+                (format!("failed to apply the updated schema {:?}", code), code)
+            };
+            local_db.exec_safe("ROLLBACK TO automigrate_tables; RELEASE automigrate_tables;")?;
+            ctx.result_error(&err_msg);
+            ctx.result_error_code(if err_code == ResultCode::OK {
+                ResultCode::ERROR
+            } else {
+                err_code
+            });
             cleanup(mem_db)?;
             return Err(ResultCode::OK);
         } else {
@@ -93,7 +105,11 @@ fn automigrate_impl(
         }
 
         if !desired_schema.is_empty() {
-            local_db.exec_safe(desired_schema)?;
+            if let Err(e) = local_db.exec_safe(desired_schema) {
+                let _ = local_db
+                    .exec_safe("ROLLBACK TO automigrate_tables; RELEASE automigrate_tables;");
+                return Err(e);
+            }
         }
         local_db.exec_safe("RELEASE automigrate_tables")
     } else {
@@ -110,11 +126,11 @@ fn migrate_to(
     // TODO: why not HashSet?
     let mut mem_tables: BTreeSet<String> = BTreeSet::new();
 
+    // `_` is a LIKE wildcard, escape it so only the reserved names are skipped
     let sql = "SELECT name FROM sqlite_master WHERE type = 'table'
-        AND name NOT LIKE 'sqlite_%'
-        AND name NOT LIKE 'crsql_%'
-        AND name NOT LIKE '__crsql_%'
-        AND name NOT LIKE '%__crsql_%'";
+        AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'
+        AND name NOT LIKE 'crsql\\_%' ESCAPE '\\'
+        AND name NOT LIKE '%\\_\\_crsql\\_%' ESCAPE '\\'";
     let fetch_mem_tables = mem_db.prepare_v2(sql)?;
     let fetch_local_tables = local_db.prepare_v2(sql)?;
 
@@ -168,10 +184,15 @@ fn strip_crr_statements(schema: &str) -> String {
 
 fn drop_tables(local_db: *mut sqlite3, tables: Vec<String>) -> Result<ResultCode, ResultCode> {
     for table in tables {
+        let is_a_crr = crate::is_crr(local_db, &table)?;
         local_db.exec_safe(&format!(
             "DROP TABLE \"{table}\"",
             table = crate::util::escape_ident(&table)
         ))?;
+        if is_a_crr {
+            // the crr triggers went with the table, the clock and pk lookaside tables did not
+            crate::remove_crr_clock_table_if_exists(local_db, &table)?;
+        }
     }
 
     Ok(ResultCode::OK)
@@ -412,16 +433,20 @@ fn maybe_recreate_index(
         return Err(ResultCode::CONSTRAINT);
     }
 
-    if fetch_is_unique_mem.column_int(0) != fetch_is_unique_local.column_int(0) {
-        // We cannot alter a table against which we have open statements
-        // drop to finalize those statements
-        drop(fetch_is_unique_mem);
-        drop(fetch_is_unique_local);
+    let uniqueness_changed =
+        fetch_is_unique_mem.column_int(0) != fetch_is_unique_local.column_int(0);
+    // We cannot alter a table against which we have open statements
+    // drop to finalize those statements
+    drop(fetch_is_unique_mem);
+    drop(fetch_is_unique_local);
+    if uniqueness_changed {
         return recreate_index(local_db, idx);
     }
 
     let fetch_idx_cols_mem = mem_db.prepare_v2(IDX_COLS_SQL)?;
+    fetch_idx_cols_mem.bind_text(1, idx, sqlite::Destructor::STATIC)?;
     let fetch_idx_cols_local = local_db.prepare_v2(IDX_COLS_SQL)?;
+    fetch_idx_cols_local.bind_text(1, idx, sqlite::Destructor::STATIC)?;
 
     let mut mem_result = fetch_idx_cols_mem.step()?;
     let mut local_result = fetch_idx_cols_local.step()?;
@@ -438,6 +463,8 @@ fn maybe_recreate_index(
     }
 
     if mem_result != local_result {
+        drop(fetch_idx_cols_local);
+        drop(fetch_idx_cols_mem);
         return recreate_index(local_db, idx);
     }
 

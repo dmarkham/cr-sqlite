@@ -61,7 +61,7 @@ use backfill::*;
 use c::{crsql_freeExtData, crsql_initSiteIdExt, crsql_newExtData};
 use config::{crsql_config_get, crsql_config_set};
 use core::ffi::{c_int, c_void, CStr};
-use create_crr::create_crr;
+use create_crr::{check_schema_is_main, create_crr};
 use db_version::{crsql_next_db_version, crsql_peek_next_db_version, insert_db_version};
 use is_crr::*;
 use local_writes::after_delete::x_crsql_after_delete;
@@ -95,9 +95,7 @@ pub extern "C" fn crsql_as_table(
 
     if let Err(_) = crsql_as_table_impl(db, table) {
         ctx.result_error("failed to downgrade the crr");
-        if let Err(_) = db.exec_safe("ROLLBACK") {
-            // fine.
-        }
+        let _ = db.exec_safe("ROLLBACK TO as_table; RELEASE as_table;");
         return;
     }
 
@@ -781,7 +779,7 @@ unsafe extern "C" fn x_crsql_as_crr(
     if rc != ResultCode::OK as c_int {
         sqlite::result_error(ctx, err_msg, -1);
         sqlite::result_error_code(ctx, rc);
-        let _ = db.exec_safe("ROLLBACK");
+        let _ = db.exec_safe("ROLLBACK TO as_crr; RELEASE as_crr;");
         return;
     }
 
@@ -817,12 +815,15 @@ unsafe extern "C" fn x_crsql_begin_alter(
     }
 
     let args = sqlite::args!(argc, argv);
-    // TODO: use schema name!
-    let (_schema_name, table_name) = if argc == 2 {
+    let (schema_name, table_name) = if argc == 2 {
         (args[0].text(), args[1].text())
     } else {
         ("main\0", args[0].text())
     };
+    if let Err(msg) = check_schema_is_main(schema_name) {
+        ctx.result_error(&msg);
+        return;
+    }
 
     let db = ctx.db_handle();
     let rc = db.exec_safe("SAVEPOINT alter_crr");
@@ -833,7 +834,7 @@ unsafe extern "C" fn x_crsql_begin_alter(
     let rc = remove_crr_triggers_if_exist(db, table_name);
     if rc.is_err() {
         sqlite::result_error_code(ctx, rc.unwrap_err() as c_int);
-        let _ = db.exec_safe("ROLLBACK");
+        let _ = db.exec_safe("ROLLBACK TO alter_crr; RELEASE alter_crr;");
         return;
     }
     ctx.result_text_static("OK");
@@ -859,11 +860,20 @@ unsafe extern "C" fn x_crsql_commit_alter(
         ("main\0", args[0].text())
     };
 
+    if let Err(msg) = check_schema_is_main(schema_name) {
+        ctx.result_error(&msg);
+        return;
+    }
+
     let non_destructive = if argc >= 3 { args[2].int() == 1 } else { false };
 
     let ext_data = ctx.user_data() as *mut c::crsql_ExtData;
     let mut err_msg = null_mut();
     let db = ctx.db_handle();
+
+    // The schema_version alone can't tell this alteration apart from an earlier one that was
+    // rolled back to the same savepoint, so always re-pull the table infos.
+    (*ext_data).pragmaSchemaVersionForTableInfos = -1;
 
     let rc = if non_destructive {
         match pull_table_info(db, table_name, &mut err_msg as *mut _) {
@@ -911,17 +921,23 @@ unsafe extern "C" fn x_crsql_commit_alter(
         rc
     };
     if rc != ResultCode::OK as c_int {
-        // TODO: use err_msg
         let error_str = if !err_msg.is_null() {
             unsafe { CStr::from_ptr(err_msg).to_string_lossy() }
         } else {
-            Cow::Borrowed("Hello World")
+            // nothing more specific was recorded, fall back to the connection's last error
+            Cow::Owned(format!(
+                "{} (code {})",
+                db.errmsg().unwrap_or_default(),
+                rc
+            ))
         };
         ctx.result_error(&format!(
             "failed compacting tables post alteration: {}",
             error_str
         ));
-        let _ = db.exec_safe("ROLLBACK");
+        sqlite::result_error_code(ctx, rc);
+        // undo to the savepoint crsql_begin_alter opened (if any), not the caller's transaction
+        let _ = db.exec_safe("ROLLBACK TO alter_crr; RELEASE alter_crr;");
         return;
     }
 }
