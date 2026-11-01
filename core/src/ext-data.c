@@ -18,6 +18,9 @@ void crsql_drop_last_db_versions_map(crsql_ExtData *pExtData);
 // The initialization here is incomplete! We need to call crsql_initSiteIdExt after this.
 crsql_ExtData *crsql_newExtData(sqlite3 *db) {
   crsql_ExtData *pExtData = sqlite3_malloc(sizeof *pExtData);
+  if (pExtData == 0) {
+    return 0;
+  }
 
   pExtData->siteId = 0;
   pExtData->pPragmaSchemaVersionStmt = 0;
@@ -78,7 +81,7 @@ crsql_ExtData *crsql_newExtData(sqlite3 *db) {
   crsql_init_last_db_versions_map(pExtData);
   crsql_init_ordinal_map(pExtData);
 
-  sqlite3_stmt *pStmt;
+  sqlite3_stmt *pStmt = 0;
 
 
   rc += sqlite3_prepare_v2(db,
@@ -87,6 +90,7 @@ crsql_ExtData *crsql_newExtData(sqlite3 *db) {
                            -1, &pStmt, 0);
 
   if (rc != SQLITE_OK) {
+    sqlite3_finalize(pStmt);
     crsql_freeExtData(pExtData);
     return 0;
   }
@@ -99,14 +103,11 @@ crsql_ExtData *crsql_newExtData(sqlite3 *db) {
     int colType = sqlite3_column_type(pStmt, 1);
 
     if (strcmp("merge-equal-values", (char *)name) == 0) {
-      if (colType == SQLITE_INTEGER) {
-        const int value = sqlite3_column_int(pStmt, 1);
-        pExtData->mergeEqualValues = value;
-      } else {
-        // broken setting...
-        crsql_freeExtData(pExtData);
-        return 0;
-      }
+      // crsql_config_set only stores 0 or 1. Anything else (written by hand
+      // or by an older version) keeps the default rather than making the
+      // database impossible to open; reload_connection_config agrees.
+      pExtData->mergeEqualValues =
+          colType == SQLITE_INTEGER && sqlite3_column_int(pStmt, 1) == 1;
     } else {
       // unhandled config setting
     }
