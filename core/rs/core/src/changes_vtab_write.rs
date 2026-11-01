@@ -80,7 +80,10 @@ fn did_cid_win(
     let col_val_stmt_ref = tbl_info.get_col_value_stmt(db, col_name)?;
     let col_val_stmt = col_val_stmt_ref.as_ref().ok_or(ResultCode::ERROR)?;
 
-    let bind_result = bind_package_to_stmt(col_val_stmt.stmt, &unpacked_pks, 0);
+    // ?1 is the incoming value, the pks follow.
+    let bind_result = col_val_stmt
+        .bind_value(1, insert_val)
+        .and_then(|_| bind_package_to_stmt(col_val_stmt.stmt, &unpacked_pks, 1));
     if let Err(rc) = bind_result {
         reset_cached_stmt(col_val_stmt.stmt)?;
         return Err(rc);
@@ -90,6 +93,8 @@ fn did_cid_win(
     match step_result {
         Ok(ResultCode::ROW) => {
             let local_value = col_val_stmt.column_value(0)?;
+            // compare the incoming value as the column would store it, not as sent.
+            let insert_val = col_val_stmt.column_value(1)?;
             let ret = crsql_compare_sqlite_values(insert_val, local_value);
             reset_cached_stmt(col_val_stmt.stmt)?;
             if ret == 0 && unsafe { (*ext_data).mergeEqualValues == 1 } {
@@ -226,6 +231,37 @@ fn set_winner_clock(
     Ok(rowid)
 }
 
+/**
+ * Runs `f` with the sync bit set so the crr triggers ignore the writes `f` makes.
+ * The bit is per-connection and nothing else clears it, so it is cleared again whether
+ * or not `f` (or setting the bit) succeeded. `f`'s error wins over a clear error.
+ */
+unsafe fn with_sync_bit<T>(
+    ext_data: *mut crsql_ExtData,
+    f: impl FnOnce() -> Result<T, ResultCode>,
+) -> Result<T, ResultCode> {
+    let set_rc = (*ext_data)
+        .pSetSyncBitStmt
+        .step()
+        .and_then(|_| (*ext_data).pSetSyncBitStmt.reset());
+    let rc = set_rc.and_then(|_| f());
+    let clear_rc = (*ext_data).pClearSyncBitStmt.step();
+    let clear_reset_rc = (*ext_data).pClearSyncBitStmt.reset();
+    let ret = rc?;
+    clear_rc?;
+    clear_reset_rc?;
+    Ok(ret)
+}
+
+/// Steps a merge statement and resets it, returning the step's error if there was one.
+fn step_and_reset(stmt: &sqlite::ManagedStmt) -> Result<ResultCode, ResultCode> {
+    let rc = stmt.step();
+    let reset_rc = reset_cached_stmt(stmt.stmt);
+    let rc = rc?;
+    reset_rc?;
+    Ok(rc)
+}
+
 fn merge_sentinel_only_insert(
     db: *mut sqlite3,
     ext_data: *mut crsql_ExtData,
@@ -246,46 +282,21 @@ fn merge_sentinel_only_insert(
         reset_cached_stmt(merge_stmt.stmt)?;
         return Err(rc);
     }
-    let rc = unsafe {
-        (*ext_data)
-            .pSetSyncBitStmt
-            .step()
-            .and_then(|_| merge_stmt.step())
-    };
+    unsafe { with_sync_bit(ext_data, || step_and_reset(merge_stmt))? };
 
-    unsafe { (*ext_data).pSetSyncBitStmt.reset()? };
-    reset_cached_stmt(merge_stmt.stmt)?;
-
-    let sync_rc = unsafe {
-        let rc = (*ext_data).pClearSyncBitStmt.step();
-        (*ext_data).pClearSyncBitStmt.reset()?;
-        rc
-    };
-
-    if let Err(sync_rc) = sync_rc {
-        return Err(sync_rc);
-    }
-    if let Err(rc) = rc {
-        return Err(rc);
-    }
-
-    if rc.is_ok() {
-        zero_clocks_on_resurrect(db, tbl_info, key)?;
-        return set_winner_clock(
-            db,
-            ext_data,
-            tbl_info,
-            key,
-            crate::c::INSERT_SENTINEL,
-            remote_col_vrsn,
-            remote_db_vsn,
-            remote_site_id,
-            remote_seq,
-            remote_ts,
-        );
-    }
-
-    Ok(-1)
+    zero_clocks_on_resurrect(db, tbl_info, key)?;
+    set_winner_clock(
+        db,
+        ext_data,
+        tbl_info,
+        key,
+        crate::c::INSERT_SENTINEL,
+        remote_col_vrsn,
+        remote_db_vsn,
+        remote_site_id,
+        remote_seq,
+        remote_ts,
+    )
 }
 
 fn zero_clocks_on_resurrect(
@@ -320,23 +331,7 @@ unsafe fn merge_delete(
         reset_cached_stmt(delete_stmt.stmt)?;
         return Err(rc);
     }
-    let rc = (*ext_data)
-        .pSetSyncBitStmt
-        .step()
-        .and_then(|_| delete_stmt.step());
-
-    (*ext_data).pSetSyncBitStmt.reset()?;
-    reset_cached_stmt(delete_stmt.stmt)?;
-
-    let sync_rc = (*ext_data).pClearSyncBitStmt.step();
-
-    (*ext_data).pClearSyncBitStmt.reset()?;
-    if let Err(sync_rc) = sync_rc {
-        return Err(sync_rc);
-    }
-    if let Err(rc) = rc {
-        return Err(rc);
-    }
+    with_sync_bit(ext_data, || step_and_reset(delete_stmt))?;
 
     let ret = set_winner_clock(
         db,
@@ -477,6 +472,13 @@ unsafe fn merge_insert(
     }
 
     let insert_site_id = insert_site_id.blob();
+    // An empty (or NULL) site id means the change is our own: like local writes it is
+    // recorded with the local ordinal (0), so site id tie breaks must compare our site id.
+    let origin_site_id = if insert_site_id.is_empty() {
+        core::slice::from_raw_parts((*(*tab).pExtData).siteId, crate::consts::SITE_ID_LEN as usize)
+    } else {
+        insert_site_id
+    };
 
     let mut tbl_infos = mem::ManuallyDrop::new(Box::from_raw(
         (*(*tab).pExtData).tableInfos as *mut Vec<TableInfo>,
@@ -497,7 +499,17 @@ unsafe fn merge_insert(
     let tbl_info_index = tbl_info_index.unwrap();
 
     let tbl_info = &mut tbl_infos[tbl_info_index];
-    let unpacked_pks = unpack_columns(insert_pks.blob())?;
+    let unpacked_pks = match unpack_columns(insert_pks.blob()) {
+        Ok(pks) if pks.len() == tbl_info.pks.len() => pks,
+        _ => {
+            let err = CString::new(format!(
+                "crsql - malformed primary key for table {}",
+                insert_tbl
+            ))?;
+            *errmsg = err.into_raw();
+            return Err(ResultCode::ERROR);
+        }
+    };
 
     // Get or create key as the first thing we do.
     // We'll need the key for all later operations.
@@ -532,7 +544,7 @@ unsafe fn merge_insert(
                         &tbl_info,
                         key,
                         insert_col,
-                        insert_site_id,
+                        origin_site_id,
                         errmsg,
                     )?
                 {
@@ -545,7 +557,7 @@ unsafe fn merge_insert(
                         insert_col,
                         insert_col_vrsn,
                         insert_db_vrsn,
-                        insert_site_id,
+                        origin_site_id,
                         insert_seq,
                         insert_ts,
                     )?;
@@ -561,7 +573,7 @@ unsafe fn merge_insert(
                 key,
                 insert_col_vrsn,
                 insert_db_vrsn,
-                insert_site_id,
+                origin_site_id,
                 insert_seq,
                 insert_ts,
             );
@@ -599,7 +611,7 @@ unsafe fn merge_insert(
                 key,
                 insert_col_vrsn,
                 insert_db_vrsn,
-                insert_site_id,
+                origin_site_id,
                 insert_seq,
                 insert_ts,
             )?;
@@ -628,7 +640,7 @@ unsafe fn merge_insert(
                 key,
                 insert_cl,
                 insert_db_vrsn,
-                insert_site_id,
+                origin_site_id,
                 insert_seq,
                 insert_ts,
             )?;
@@ -652,7 +664,7 @@ unsafe fn merge_insert(
                 &unpacked_pks,
                 key,
                 insert_val,
-                insert_site_id,
+                origin_site_id,
                 insert_col,
                 insert_col_vrsn,
                 errmsg,
@@ -676,21 +688,7 @@ unsafe fn merge_insert(
             return Err(rc);
         }
 
-        let rc = (*(*tab).pExtData)
-            .pSetSyncBitStmt
-            .step()
-            .and_then(|_| (*(*tab).pExtData).pSetSyncBitStmt.reset())
-            .and_then(|_| merge_stmt.step());
-
-        reset_cached_stmt(merge_stmt.stmt)?;
-
-        let sync_rc = (*(*tab).pExtData)
-            .pClearSyncBitStmt
-            .step()
-            .and_then(|_| (*(*tab).pExtData).pClearSyncBitStmt.reset());
-
-        rc?;
-        sync_rc?;
+        with_sync_bit((*tab).pExtData, || step_and_reset(merge_stmt))?;
 
         let merge_result = set_winner_clock(
             db,
@@ -700,7 +698,7 @@ unsafe fn merge_insert(
             insert_col,
             insert_col_vrsn,
             insert_db_vrsn,
-            insert_site_id,
+            origin_site_id,
             insert_seq,
             insert_ts,
         );
@@ -716,8 +714,12 @@ unsafe fn merge_insert(
         }
     })();
 
+    if res.is_err() {
+        return res;
+    }
+
     // Update the received db_version whether the change won or not.
-    if res.is_ok() && !insert_site_id.is_empty() {
+    if !insert_site_id.is_empty() {
         if let Err(rc) = insert_db_version((*tab).pExtData, insert_site_id, insert_db_vrsn) {
             let err = CString::new(format!(
                 "Unable to insert db version {} for site id {:?}: {:?}",
@@ -726,11 +728,11 @@ unsafe fn merge_insert(
             *errmsg = err.into_raw();
             return Err(rc);
         }
+    }
 
-        // a bigger cl always wins
-        if insert_cl > local_cl {
-            tbl_info.set_cl(key, insert_cl);
-        }
+    // a bigger cl always wins, whoever sent it
+    if insert_cl > local_cl {
+        tbl_info.set_cl(key, insert_cl);
     }
 
     res
