@@ -9,6 +9,19 @@ use core::str::Utf8Error;
 use sqlite::{sqlite3, ColumnType, Connection, ResultCode};
 use sqlite_nostd as sqlite;
 
+/// Takes ownership of an error message SQLite (or crsqlite) allocated: returns
+/// its text and frees it. None for a null pointer.
+pub fn take_err_msg(err: *mut core::ffi::c_char) -> Option<String> {
+    if err.is_null() {
+        return None;
+    }
+    let msg = unsafe { core::ffi::CStr::from_ptr(err) }
+        .to_string_lossy()
+        .into_owned();
+    sqlite::free(err as *mut core::ffi::c_void);
+    Some(msg)
+}
+
 pub fn get_dflt_value(
     db: *mut sqlite3,
     table: &str,

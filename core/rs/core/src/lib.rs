@@ -1125,14 +1125,9 @@ unsafe extern "C" fn x_crsql_commit_alter(
         rc
     };
     if rc != ResultCode::OK as c_int {
-        let error_str = if !err_msg.is_null() {
-            let msg = unsafe { CStr::from_ptr(err_msg).to_string_lossy().into_owned() };
-            sqlite::free(err_msg as *mut c_void);
-            msg
-        } else {
-            // nothing more specific was recorded, fall back to the connection's last error
-            format!("{} (code {})", db.errmsg().unwrap_or_default(), rc)
-        };
+        // nothing more specific recorded: fall back to the connection's last error
+        let error_str = util::take_err_msg(err_msg)
+            .unwrap_or_else(|| format!("{} (code {})", db.errmsg().unwrap_or_default(), rc));
         ctx.result_error(&format!(
             "failed compacting tables post alteration: {}",
             error_str

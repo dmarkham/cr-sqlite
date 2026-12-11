@@ -22,10 +22,12 @@ use alloc::string::String;
 use crate::consts::MAX_MERGED_VERSION;
 
 /// Reads a merged col_version, db_version, cl or seq: a whole number from `min`
-/// (0, or 1 for cl, where 0 means "no row") to MAX_MERGED_VERSION. A REAL holding a whole number counts as that integer,
-/// since some drivers bind numbers past 2^31 as doubles. Anything else (text,
-/// NULL, a blob, a fraction, a negative or a larger number) is refused with a
-/// message naming the field and what arrived.
+/// (0, or 1 for cl, where 0 means "no row") to MAX_MERGED_VERSION. A REAL
+/// holding a whole number counts as that integer, since some drivers bind
+/// numbers past 2^31 as doubles, and so does text that is exactly a whole
+/// number. Anything else (other text, NULL, a blob, a fraction, a negative or
+/// a larger number) is refused with a message naming the field and what
+/// arrived.
 pub fn merged_version(v: *mut sqlite::value, name: &str, min: i64) -> Result<i64, String> {
     let (n, got) = match v.value_type() {
         sqlite::ColumnType::Integer => {
@@ -38,7 +40,13 @@ pub fn merged_version(v: *mut sqlite::value, name: &str, min: i64) -> Result<i64
             let whole = f >= min as f64 && f <= MAX_MERGED_VERSION as f64 && (f as i64) as f64 == f;
             (if whole { Some(f as i64) } else { None }, format!("{}", f))
         }
-        sqlite::ColumnType::Text => (None, String::from("text")),
+        sqlite::ColumnType::Text => {
+            // Some transports carry 64-bit integers as strings (JSON for
+            // JavaScript): text that is exactly a whole number counts.
+            let t = v.text();
+            let digits = !t.is_empty() && t.len() <= 19 && t.bytes().all(|b| b.is_ascii_digit());
+            (if digits { t.parse::<i64>().ok() } else { None }, String::from("text"))
+        }
         sqlite::ColumnType::Blob => (None, String::from("a blob")),
         sqlite::ColumnType::Null => (None, String::from("NULL")),
     };
@@ -526,6 +534,15 @@ unsafe fn merge_insert(
     let (insert_col_vrsn, insert_db_vrsn, insert_cl, insert_seq) = match merged_versions(args) {
         Ok(v) => v,
         Err(m) => return refuse(errmsg, m),
+    };
+    // A sentinel's col_version is the row's cl in everything crsql_changes
+    // sends, and the merge stores it as the sentinel's clock value. Take the
+    // cl, so a mismatched change can't plant cl 0 ("no row") or flip a row
+    // between alive and deleted.
+    let insert_col_vrsn = if insert_col == crate::c::INSERT_SENTINEL {
+        insert_cl
+    } else {
+        insert_col_vrsn
     };
     let insert_ts = args[2 + CrsqlChangesColumn::Ts as usize].text();
 

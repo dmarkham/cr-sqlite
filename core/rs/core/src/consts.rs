@@ -27,5 +27,14 @@ pub const MIN_POSSIBLE_DB_VERSION: i64 = 0;
 // a cl past it is refused. Without a ceiling a merged value at i64::MAX would
 // overflow on the next local write into a REAL that the STRICT clock tables
 // reject. 2^62 leaves more room than any real history can use.
+//
+// Every write to a clock table keeps to it: merges (changes_vtab_write)
+// check what they take; the column update and pk move statements
+// (TableInfo::get_update_clock_stmt, get_move_non_pk_col_stmt) cap
+// col_version with min(); create, re-insert and delete check the cl they
+// return (local_writes::cl_within_ceiling); the plain inserts, backfill and
+// resurrect write constants (1 or 0); and crsql_repair_versions clamps to it.
+// A new statement that writes col_version, cl or db_version must do one of
+// these.
 pub const MAX_MERGED_VERSION: i64 = 1 << 62;
 pub const MAX_TBL_NAME_LEN: i32 = 2048;

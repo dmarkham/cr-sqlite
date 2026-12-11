@@ -18,7 +18,9 @@
 //!   even deleted: above the range it becomes MAX_MERGED_VERSION or one less,
 //!   below it 1 or 2 (0 would read as "no row");
 //! - an out-of-range crsql_db_versions entry is set to the highest in-range
-//!   db_version that site's remaining clock rows hold (0 if none);
+//!   db_version that site's remaining clock rows hold (0 if none); this
+//!   database's own entry to at least 2^61, above any real history, so what it
+//!   re-publishes comes after anything peers have pulled from it;
 //! - every repaired clock row is re-published as this database's own change,
 //!   at a new local db_version with a new seq, and so is every column of a row
 //!   whose cl was repaired (each change crsql_changes sends for a row carries
@@ -44,19 +46,25 @@ use crate::tableinfo::{crsql_ensure_table_infos_are_up_to_date, TableInfo};
 use crate::util::escape_ident;
 
 const M: i64 = MAX_MERGED_VERSION;
+/// Where this database's own crsql_db_versions entry goes when it is out of
+/// range: above any version it can really have written, so everything it
+/// re-publishes, and every later change, comes after what peers have pulled.
+const OWN_FLOOR: i64 = MAX_MERGED_VERSION / 2;
 
 fn out_of_range(col: &str) -> String {
     format!("({col} < 0 OR {col} > {M})")
 }
 
-/// A clock row with any version out of range; `t` qualifies the columns
-/// ("" or "c.").
+/// A clock row with any version out of range, or a sentinel (whose
+/// col_version is the row's cl) below 1; `t` qualifies the columns ("" or
+/// "c.").
 fn bad_clock_row(t: &str) -> String {
     format!(
-        "({} OR {} OR {})",
+        "({} OR {} OR {} OR ({t}col_name = '{sentinel}' AND {t}col_version < 1))",
         out_of_range(&format!("{t}col_version")),
         out_of_range(&format!("{t}db_version")),
-        out_of_range(&format!("{t}seq"))
+        out_of_range(&format!("{t}seq")),
+        sentinel = crate::c::DELETE_SENTINEL
     )
 }
 
@@ -77,7 +85,8 @@ fn exec(db: *mut sqlite3, sql: &str) -> Result<(), String> {
 }
 
 /// The number of clock rows and crsql_db_versions rows holding a version
-/// out of range. With `repair`, also repairs them in one savepoint. Counting
+/// out of range (not counting the in-range columns re-published with a row
+/// whose cl is repaired). With `repair`, also repairs them in one savepoint. Counting
 /// first (two passes over each clock table) keeps a repair of a healthy
 /// database from allocating a db_version.
 pub unsafe fn versions_out_of_range(
@@ -87,13 +96,8 @@ pub unsafe fn versions_out_of_range(
 ) -> Result<i64, String> {
     let mut err: *mut c_char = null_mut();
     if crsql_ensure_table_infos_are_up_to_date(db, ext_data, &mut err) != ResultCode::OK as i32 {
-        let why = if err.is_null() {
-            String::from("unknown error")
-        } else {
-            let msg = core::ffi::CStr::from_ptr(err).to_string_lossy().into_owned();
-            sqlite::free(err as *mut core::ffi::c_void);
-            msg
-        };
+        let why = crate::util::take_err_msg(err)
+            .unwrap_or_else(|| format!("{}", db.errmsg().unwrap_or_default()));
         return Err(format!("failed to load the crr table infos: {}", why));
     }
     let clocks: Vec<String> = {
@@ -167,21 +171,34 @@ unsafe fn repair_all(
         db,
         &format!(
             "UPDATE crsql_db_versions
-             SET db_version = coalesce((SELECT max(db_version) FROM ({site_versions})), 0)
+             SET db_version = CASE
+               WHEN site_id = crsql_site_id() THEN max({OWN_FLOOR}, {highest})
+               ELSE {highest} END
              WHERE {}",
-            out_of_range("db_version")
+            out_of_range("db_version"),
+            highest = format!("coalesce((SELECT max(db_version) FROM ({site_versions})), 0)")
         ),
     )?;
+
+    // This database's own entry may have been among those repaired, and the
+    // connection caches it: read it again before anything takes a version
+    // from it. A write earlier in this transaction already took one.
+    if (*ext_data).versionGuardEnlisted != 0 {
+        if (*ext_data).pendingDbVersion > M {
+            return Err(String::from(
+                "this database's own db_version is out of range and a write in this \
+                 transaction already used it; run crsql_repair_versions in a transaction \
+                 of its own",
+            ));
+        }
+    } else {
+        crate::db_version::reload_db_version(db, ext_data)?;
+    }
 
     if bad_rows.iter().all(|n| *n == 0) {
         return Ok(());
     }
 
-    // This database's own entry may have been among those lowered, and the
-    // connection caches it: read it again before taking a version from it.
-    if (*ext_data).versionGuardEnlisted == 0 {
-        crate::db_version::reload_db_version(db, ext_data)?;
-    }
     let version = crate::db_version::next_db_version(db, ext_data)?;
     if version > M {
         return Err(format!(
@@ -215,7 +232,7 @@ unsafe fn repair_all(
                 "UPDATE {clock} SET
                    col_version = CASE
                      WHEN col_name = '{sentinel}' AND col_version > {M} THEN {M} - (col_version & 1)
-                     WHEN col_name = '{sentinel}' AND col_version < 0 THEN 2 - (col_version & 1)
+                     WHEN col_name = '{sentinel}' AND col_version < 1 THEN 2 - (col_version & 1)
                      WHEN col_version > {M} THEN {M}
                      WHEN col_version < 0 THEN 0
                      ELSE col_version END,
