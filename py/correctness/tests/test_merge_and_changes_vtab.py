@@ -297,3 +297,150 @@ def test_did_cid_win_applies_column_affinity():
         assert a.execute(q).fetchall() == b.execute(q).fetchall(), group
         close(a)
         close(b)
+
+
+# Merges take col_version, db_version, cl and seq from the wire. Local writes
+# add 1 to the stored col_version, cl and db_version; a value at the top of the
+# i64 range overflows into a REAL that the STRICT clock tables reject, so every
+# later local write to that column (or delete of that row) fails, on every
+# replica the change reaches.
+MAX_MERGED_VERSION = 1 << 62
+
+# field name -> index in a crsql_changes row
+VERSION_FIELDS = {"col_version": 4, "db_version": 5, "cl": 7, "seq": 8}
+
+
+def range_node():
+    c = connect(":memory:")
+    c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY NOT NULL, v)")
+    c.execute("SELECT crsql_as_crr('t')")
+    c.commit()
+    return c
+
+
+def merge_state(c):
+    return (c.execute("SELECT * FROM t").fetchall(),
+            c.execute("SELECT count(*) FROM t__crsql_pks").fetchone()[0],
+            c.execute("SELECT count(*) FROM t__crsql_clock").fetchone()[0],
+            c.execute("SELECT * FROM crsql_db_versions").fetchall())
+
+
+def good_change():
+    return ['t', PK_1, 'v', 'x', 1, 1, SITE_1, 1, 0, '0']
+
+
+@pytest.mark.parametrize("field", list(VERSION_FIELDS))
+@pytest.mark.parametrize("bad", [
+    (1 << 63) - 1, MAX_MERGED_VERSION + 1, -1, -(1 << 63), 'abc', '5', None, b'\x05', 1.5, 1e300,
+], ids=["i64_max", "max_plus_1", "minus_1", "i64_min", "text", "numeric_text", "null", "blob",
+        "fraction", "huge_real"])
+def test_merge_rejects_out_of_range_versions(field, bad):
+    """A version outside 0..=2^62, or not a whole number, is refused and writes nothing."""
+    c = range_node()
+    ch = good_change()
+    ch[VERSION_FIELDS[field]] = bad
+    if field == "cl" and isinstance(bad, int) and bad % 2 == 0:
+        ch[2], ch[3] = '-1', None   # an even cl is a delete
+    before = merge_state(c)
+    with pytest.raises(sqlite3.Error) as e:
+        merge(c, tuple(ch))
+    assert field in str(e.value)
+    c.rollback()
+    assert merge_state(c) == before
+    close(c)
+
+
+@pytest.mark.parametrize("field", ["col_version", "db_version", "seq"])
+@pytest.mark.parametrize("ok", [0, MAX_MERGED_VERSION, 3.0], ids=["zero", "max", "whole_real"])
+def test_merge_accepts_versions_in_range(field, ok):
+    """0 and 2^62 are in range; a REAL holding a whole number (how some drivers bind
+    numbers) counts as that integer."""
+    c = range_node()
+    ch = good_change()
+    ch[VERSION_FIELDS[field]] = ok
+    merge(c, tuple(ch))
+    c.commit()
+    assert c.execute("SELECT v FROM t").fetchall() == [('x',)]
+    close(c)
+
+
+def test_largest_merged_versions_leave_the_row_writable():
+    """At the ceiling there is room for local writes: the column still updates and
+    the row still deletes and comes back."""
+    c = range_node()
+    top_odd_cl = MAX_MERGED_VERSION - 1
+    merge(c, ('t', PK_1, 'v', 'x', MAX_MERGED_VERSION, MAX_MERGED_VERSION, SITE_1, top_odd_cl, 0, '0'))
+    c.commit()
+    c.execute("UPDATE t SET v = 'local' WHERE id = 1")
+    c.commit()
+    assert c.execute("SELECT v FROM t").fetchall() == [('local',)]
+    c.execute("DELETE FROM t WHERE id = 1")
+    c.execute("INSERT INTO t VALUES (1, 'again')")
+    c.commit()
+    assert c.execute("SELECT v FROM t").fetchall() == [('again',)]
+    close(c)
+
+
+def test_merge_rejects_a_site_id_that_is_not_a_blob():
+    c = range_node()
+    ch = good_change()
+    ch[6] = 'abc'
+    before = merge_state(c)
+    with pytest.raises(sqlite3.Error) as e:
+        merge(c, tuple(ch))
+    assert "site_id" in str(e.value)
+    c.rollback()
+    assert merge_state(c) == before
+    close(c)
+
+
+@pytest.mark.parametrize("row_exists", [False, True])
+def test_merge_names_an_unknown_column(row_exists):
+    """A change for a column this table lacks (a peer on a newer schema) names the
+    table and column, and writes nothing."""
+    c = range_node()
+    if row_exists:
+        merge(c, tuple(good_change()))
+        c.commit()
+    ch = good_change()
+    ch[2] = 'zz'
+    ch[5] = 2
+    before = merge_state(c)
+    with pytest.raises(sqlite3.Error) as e:
+        merge(c, tuple(ch))
+    assert "zz" in str(e.value) and "t" in str(e.value)
+    c.rollback()
+    assert merge_state(c) == before
+    close(c)
+
+
+def test_merge_matches_column_names_exactly():
+    """cid must match the declared column name exactly, as crsql_changes emits it;
+    a different case gets the unknown-column error, not a bare SQL logic error."""
+    c = range_node()
+    ch = good_change()
+    ch[2] = 'V'
+    with pytest.raises(sqlite3.Error) as e:
+        merge(c, tuple(ch))
+    assert "V" in str(e.value)
+    close(c)
+
+
+def test_merge_accepts_a_delete_whatever_its_cid():
+    """A delete names no column; its cid is not checked."""
+    c = range_node()
+    merge(c, tuple(good_change()))
+    merge(c, ('t', PK_1, 'zz', None, 2, 2, SITE_1, 2, 0, '0'))
+    c.commit()
+    assert c.execute("SELECT * FROM t").fetchall() == []
+    close(c)
+
+
+@pytest.mark.parametrize("bad", [(1 << 63) - 1, MAX_MERGED_VERSION + 1, -1, 'abc', None])
+def test_set_db_version_rejects_out_of_range(bad):
+    c = range_node()
+    with pytest.raises(sqlite3.Error) as e:
+        c.execute("SELECT crsql_set_db_version(?, ?)", (SITE_1, bad))
+    assert "db_version" in str(e.value)
+    assert c.execute("SELECT * FROM crsql_db_versions").fetchall() == []
+    close(c)
