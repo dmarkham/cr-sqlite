@@ -1399,7 +1399,14 @@ unsafe extern "C" fn x_crsql_set_db_version(
     }
 
     let args = sqlite::args!(argc, argv);
-    let (site_id, db_version) = (args[0].blob(), args[1].int64());
+    let db_version = match changes_vtab_write::merged_version(args[1], "db_version") {
+        Ok(v) => v,
+        Err(m) => {
+            ctx.result_error(&format!("crsql_set_db_version: {}", m));
+            return;
+        }
+    };
+    let site_id = args[0].blob();
     let ext_data = ctx.user_data() as *mut c::crsql_ExtData;
 
     let ret = insert_db_version(ext_data, site_id, db_version);

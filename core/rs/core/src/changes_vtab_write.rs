@@ -17,6 +17,37 @@ use crate::pack_columns::{unpack_columns, ColumnValue};
 use crate::stmt_cache::reset_cached_stmt;
 use crate::tableinfo::{crsql_ensure_table_infos_are_up_to_date, TableInfo};
 use crate::util::slab_rowid;
+use alloc::string::String;
+
+use crate::consts::MAX_MERGED_VERSION;
+
+/// Reads a merged col_version, db_version, cl or seq: a whole number from 0 to
+/// MAX_MERGED_VERSION. A REAL holding a whole number counts as that integer,
+/// since some drivers bind numbers past 2^31 as doubles. Anything else (text,
+/// NULL, a blob, a fraction, a negative or a larger number) is refused with a
+/// message naming the field.
+pub fn merged_version(v: *mut sqlite::value, name: &str) -> Result<i64, String> {
+    let n = match v.value_type() {
+        sqlite::ColumnType::Integer => Some(v.int64()),
+        sqlite::ColumnType::Float => {
+            let f = v.double();
+            // Range first, so the cast cannot saturate; NaN fails both tests.
+            if f >= 0.0 && f <= MAX_MERGED_VERSION as f64 && (f as i64) as f64 == f {
+                Some(f as i64)
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    match n {
+        Some(n) if (0..=MAX_MERGED_VERSION).contains(&n) => Ok(n),
+        _ => Err(format!(
+            "{} must be a whole number from 0 to {}",
+            name, MAX_MERGED_VERSION
+        )),
+    }
+}
 
 /**
  * did_cid_win does not take into account the causal length.
@@ -458,11 +489,23 @@ unsafe fn merge_insert(
 
     let insert_col = insert_col.text();
     let insert_val = args[2 + CrsqlChangesColumn::Cval as usize];
-    let insert_col_vrsn = args[2 + CrsqlChangesColumn::ColVrsn as usize].int64();
-    let insert_db_vrsn = args[2 + CrsqlChangesColumn::DbVrsn as usize].int64();
+    let versions = (|| -> Result<(i64, i64, i64, i64), String> {
+        Ok((
+            merged_version(args[2 + CrsqlChangesColumn::ColVrsn as usize], "col_version")?,
+            merged_version(args[2 + CrsqlChangesColumn::DbVrsn as usize], "db_version")?,
+            merged_version(args[2 + CrsqlChangesColumn::Cl as usize], "cl")?,
+            merged_version(args[2 + CrsqlChangesColumn::Seq as usize], "seq")?,
+        ))
+    })();
+    let (insert_col_vrsn, insert_db_vrsn, insert_cl, insert_seq) = match versions {
+        Ok(v) => v,
+        Err(m) => {
+            let err = CString::new(format!("crsql_changes: {}", m))?;
+            *errmsg = err.into_raw();
+            return Err(ResultCode::ERROR);
+        }
+    };
     let insert_site_id = args[2 + CrsqlChangesColumn::SiteId as usize];
-    let insert_cl = args[2 + CrsqlChangesColumn::Cl as usize].int64();
-    let insert_seq = args[2 + CrsqlChangesColumn::Seq as usize].int64();
     let insert_ts = args[2 + CrsqlChangesColumn::Ts as usize].text();
 
     if insert_site_id.bytes() > crate::consts::SITE_ID_LEN {
@@ -474,7 +517,7 @@ unsafe fn merge_insert(
     // Every merged change must say where it came from: its db_version is recorded for
     // that site, and a change with no site would be attributed to us at a db_version
     // our own clock never reached.
-    if insert_site_id.bytes() == 0 {
+    if insert_site_id.bytes() == 0 || insert_site_id.value_type() != sqlite::ColumnType::Blob {
         let err = CString::new("crsql_changes: site_id must be a non-empty blob")?;
         *errmsg = err.into_raw();
         return Err(ResultCode::ERROR);
@@ -501,6 +544,21 @@ unsafe fn merge_insert(
     let tbl_info_index = tbl_info_index.unwrap();
 
     let tbl_info = &mut tbl_infos[tbl_info_index];
+
+    // A change that sets a column must name one the table has, exactly as
+    // crsql_changes emits it (a peer on a newer schema sends columns this
+    // replica lacks). Deletes (even cl) and sentinels name no column. Checked
+    // before the pk lookup below, which writes a key for a new row.
+    let sets_a_column = insert_cl % 2 == 1 && insert_col != crate::c::INSERT_SENTINEL;
+    if sets_a_column && !tbl_info.non_pks.iter().any(|c| c.name == insert_col) {
+        let err = CString::new(format!(
+            "crsql_changes: table {} has no column {}",
+            insert_tbl, insert_col
+        ))?;
+        *errmsg = err.into_raw();
+        return Err(ResultCode::ERROR);
+    }
+
     let unpacked_pks = match unpack_columns(insert_pks.blob()) {
         Ok(pks) if pks.len() == tbl_info.pks.len() => pks,
         _ => {
