@@ -1,54 +1,61 @@
 //! crsql_check_versions() and crsql_repair_versions(): find, and bring back
-//! into range, the versions a database merged before merges refused them.
+//! into range, versions a database holds outside what merges accept.
 //!
 //! Merges accept col_version, db_version, cl and seq from 0 to
-//! MAX_MERGED_VERSION. A database that merged values outside that range
-//! earlier still holds them, and they keep doing harm: a col_version or cl
-//! near i64::MAX overflows on the next local UPDATE or DELETE, a db_version
-//! there pins crsql_db_versions for its site, and peers refuse every change
-//! the database sends for those rows.
+//! MAX_MERGED_VERSION. A database can still hold values outside that range:
+//! ones it merged before merges refused them, or a local edit of a value a
+//! hostile or corrupt peer placed at the ceiling. They do harm: a col_version
+//! or cl near i64::MAX overflows on the next local UPDATE or DELETE, a
+//! db_version there pins crsql_db_versions for its site, and peers refuse
+//! every change the database sends for those rows.
 //!
-//! The repair is deterministic, so every replica that holds the same bad
-//! values repairs them to the same values and they still converge:
+//! The repair is deterministic, so replicas holding the same bad values
+//! repair them to the same values and still converge:
 //!
-//! - col_version and seq are clamped to 0..=MAX_MERGED_VERSION;
-//! - cl (the delete sentinel's col_version) is clamped keeping its parity,
-//!   since odd means alive and even means deleted;
-//! - a crsql_db_versions entry out of range is set to the highest in-range
-//!   db_version the clock tables hold for that site (0 if none);
-//! - a clock db_version above the range is given its site's repaired entry,
-//!   and one below it becomes 0. A db_version never decides a merge, only
-//!   which changes a pull returns.
+//! - a col_version above the range becomes REPAIRED_VERSION (2^61), leaving
+//!   local edits 2^61 steps before the ceiling; a negative one becomes 0;
+//! - cl (the delete sentinel's col_version) keeps its parity, odd alive and
+//!   even deleted: above the range it becomes REPAIRED_VERSION or one less,
+//!   below it 1 or 2 (0 would read as "no row");
+//! - an out-of-range crsql_db_versions entry is set to the highest in-range
+//!   db_version that site's remaining clock rows hold (0 if none);
+//! - every repaired clock row is re-published as this database's own change,
+//!   at a new local db_version with a new seq. Peers that refused the
+//!   original, or have pulled past its db_version, receive it again; peers
+//!   that hold the same row see an equal version and value and keep theirs.
 
-use alloc::boxed::Box;
-use alloc::collections::BTreeMap;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use core::ffi::c_char;
-use core::mem;
 use core::ptr::null_mut;
+
+use alloc::boxed::Box;
+use core::mem;
 
 use sqlite::{sqlite3, Connection, ResultCode};
 use sqlite_nostd as sqlite;
 
 use crate::c::crsql_ExtData;
-use crate::consts::MAX_MERGED_VERSION;
+use crate::consts::{MAX_MERGED_VERSION, REPAIRED_VERSION};
 use crate::tableinfo::{crsql_ensure_table_infos_are_up_to_date, TableInfo};
 use crate::util::escape_ident;
 
 const M: i64 = MAX_MERGED_VERSION;
+const R: i64 = REPAIRED_VERSION;
 
 fn out_of_range(col: &str) -> String {
     format!("({col} < 0 OR {col} > {M})")
 }
 
-fn bad_clock_row() -> String {
+/// A clock row with any version out of range; `t` qualifies the columns
+/// ("" or "c.").
+fn bad_clock_row(t: &str) -> String {
     format!(
-        "{} OR {} OR {}",
-        out_of_range("col_version"),
-        out_of_range("db_version"),
-        out_of_range("seq")
+        "({} OR {} OR {})",
+        out_of_range(&format!("{t}col_version")),
+        out_of_range(&format!("{t}db_version")),
+        out_of_range(&format!("{t}seq"))
     )
 }
 
@@ -69,8 +76,9 @@ fn exec(db: *mut sqlite3, sql: &str) -> Result<(), String> {
 }
 
 /// The number of clock rows and crsql_db_versions rows holding a version
-/// out of range. With `repair`, also brings them into range in one savepoint
-/// and drops the caches that may hold the old values.
+/// out of range. With `repair`, also repairs them in one savepoint. Counting
+/// first (two passes over each clock table) keeps a repair of a healthy
+/// database from allocating a db_version.
 pub unsafe fn versions_out_of_range(
     db: *mut sqlite3,
     ext_data: *mut crsql_ExtData,
@@ -96,44 +104,50 @@ pub unsafe fn versions_out_of_range(
             .collect()
     };
 
-    let mut n = count(
+    let bad_sites = count(
         db,
         &format!(
             "SELECT count(*) FROM crsql_db_versions WHERE {}",
             out_of_range("db_version")
         ),
     )?;
+    let mut bad_rows = 0;
     for clock in &clocks {
-        n += count(
+        bad_rows += count(
             db,
-            &format!("SELECT count(*) FROM {clock} WHERE {}", bad_clock_row()),
+            &format!("SELECT count(*) FROM {clock} WHERE {}", bad_clock_row("")),
         )?;
     }
+    let n = bad_sites + bad_rows;
     if !repair || n == 0 {
         return Ok(n);
     }
 
-    exec(db, "SAVEPOINT crsql_repair_versions")?;
-    let res = repair_all(db, &clocks);
-    match res {
-        Ok(()) => exec(db, "RELEASE crsql_repair_versions")?,
-        Err(_) => {
-            let _ = exec(
-                db,
-                "ROLLBACK TO crsql_repair_versions; RELEASE crsql_repair_versions",
-            );
-        }
+    let res = exec(db, "SAVEPOINT crsql_repair_versions")
+        .and_then(|_| repair_all(db, ext_data, &clocks, bad_rows > 0))
+        .and_then(|_| exec(db, "RELEASE crsql_repair_versions"));
+    if res.is_err() {
+        // Undo whatever went in and close the savepoint, even when RELEASE
+        // itself failed. If SAVEPOINT failed there is nothing to undo and
+        // these fail harmlessly.
+        let _ = db.exec_safe("ROLLBACK TO crsql_repair_versions");
+        let _ = db.exec_safe("RELEASE crsql_repair_versions");
     }
-    // Whether or not it went through, the caches may now disagree with the
-    // tables: drop them so they are read again.
-    drop_version_caches(ext_data);
+    // Repaired or rolled back, the caches may hold values the tables no
+    // longer do.
+    crate::commit::clear_merge_caches(ext_data);
     res.map(|_| n)
 }
 
-unsafe fn repair_all(db: *mut sqlite3, clocks: &[String]) -> Result<(), String> {
-    // crsql_db_versions first: the highest in-range db_version each site's
-    // clock rows hold.
-    let in_range_versions = if clocks.is_empty() {
+unsafe fn repair_all(
+    db: *mut sqlite3,
+    ext_data: *mut crsql_ExtData,
+    clocks: &[String],
+    any_bad_rows: bool,
+) -> Result<(), String> {
+    // crsql_db_versions first, from the clock rows that stay the site's:
+    // the bad ones are re-published below as this database's own.
+    let site_versions = if clocks.is_empty() {
         String::from("SELECT NULL AS db_version WHERE 0")
     } else {
         clocks
@@ -141,7 +155,8 @@ unsafe fn repair_all(db: *mut sqlite3, clocks: &[String]) -> Result<(), String> 
             .map(|clock| {
                 format!(
                     "SELECT c.db_version FROM {clock} c JOIN crsql_site_id s ON s.ordinal = c.site_id
-                     WHERE s.site_id = crsql_db_versions.site_id AND c.db_version BETWEEN 0 AND {M}"
+                     WHERE s.site_id = crsql_db_versions.site_id AND NOT {bad}",
+                    bad = bad_clock_row("c.")
                 )
             })
             .collect::<Vec<_>>()
@@ -151,50 +166,35 @@ unsafe fn repair_all(db: *mut sqlite3, clocks: &[String]) -> Result<(), String> 
         db,
         &format!(
             "UPDATE crsql_db_versions
-             SET db_version = coalesce((SELECT max(db_version) FROM ({in_range_versions})), 0)
+             SET db_version = coalesce((SELECT max(db_version) FROM ({site_versions})), 0)
              WHERE {}",
             out_of_range("db_version")
         ),
     )?;
 
+    if !any_bad_rows {
+        return Ok(());
+    }
+    let version = crate::db_version::next_db_version(db, ext_data)?;
     for clock in clocks {
         exec(
             db,
             &format!(
                 "UPDATE {clock} SET
                    col_version = CASE
-                     WHEN col_name = '{sentinel}' AND col_version > {M} THEN {M} - (col_version & 1)
-                     WHEN col_name = '{sentinel}' AND col_version < 0 THEN col_version & 1
-                     WHEN col_version > {M} THEN {M}
+                     WHEN col_name = '{sentinel}' AND col_version > {M} THEN {R} - (col_version & 1)
+                     WHEN col_name = '{sentinel}' AND col_version < 0 THEN 2 - (col_version & 1)
+                     WHEN col_version > {M} THEN {R}
                      WHEN col_version < 0 THEN 0
                      ELSE col_version END,
-                   seq = max(0, min(seq, {M})),
-                   db_version = CASE
-                     WHEN db_version > {M} THEN coalesce(
-                       (SELECT d.db_version FROM crsql_db_versions d
-                        JOIN crsql_site_id s ON s.site_id = d.site_id
-                        WHERE s.ordinal = {clock}.site_id), 0)
-                     WHEN db_version < 0 THEN 0
-                     ELSE db_version END
+                   db_version = {version},
+                   site_id = 0,
+                   seq = crsql_increment_and_get_seq()
                  WHERE {bad}",
                 sentinel = crate::c::DELETE_SENTINEL,
-                bad = bad_clock_row()
+                bad = bad_clock_row("")
             ),
         )?;
     }
     Ok(())
-}
-
-/// The causal lengths cached per table and the db_versions cached per site
-/// for this transaction.
-unsafe fn drop_version_caches(ext_data: *mut crsql_ExtData) {
-    let mut tbl_infos =
-        mem::ManuallyDrop::new(Box::from_raw((*ext_data).tableInfos as *mut Vec<TableInfo>));
-    for t in tbl_infos.iter_mut() {
-        t.clear_cl_cache();
-    }
-    let mut last_db_versions = mem::ManuallyDrop::new(Box::from_raw(
-        (*ext_data).lastDbVersions as *mut BTreeMap<Vec<u8>, i64>,
-    ));
-    last_db_versions.clear();
 }

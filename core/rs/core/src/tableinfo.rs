@@ -141,6 +141,24 @@ impl TableInfo {
         }
     }
 
+    /// The key of an existing row's pks, without creating one.
+    pub fn get_key(
+        &self,
+        db: *mut sqlite3,
+        pks: &Vec<ColumnValue>,
+    ) -> Result<Option<sqlite::int64>, ResultCode> {
+        let stmt_ref = self.get_select_key_stmt(db)?;
+        let stmt = stmt_ref.as_ref().ok_or(ResultCode::ERROR)?;
+        bind_package_to_stmt(stmt.stmt, pks, 0)?;
+        let ret = match stmt.step() {
+            Ok(ResultCode::DONE) => Ok(None),
+            Ok(ResultCode::ROW) => Ok(Some(stmt.column_int64(0))),
+            Ok(rc) | Err(rc) => Err(rc),
+        };
+        reset_cached_stmt(stmt.stmt)?;
+        ret
+    }
+
     pub fn get_or_create_key_via_raw_values(
         &self,
         db: *mut sqlite3,

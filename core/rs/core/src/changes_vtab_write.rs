@@ -51,6 +51,24 @@ pub fn merged_version(v: *mut sqlite::value, name: &str) -> Result<i64, String> 
     }
 }
 
+/// The merged change's col_version, db_version, cl and seq.
+fn merged_versions(args: &[*mut sqlite::value]) -> Result<(i64, i64, i64, i64), String> {
+    Ok((
+        merged_version(args[2 + CrsqlChangesColumn::ColVrsn as usize], "col_version")?,
+        merged_version(args[2 + CrsqlChangesColumn::DbVrsn as usize], "db_version")?,
+        merged_version(args[2 + CrsqlChangesColumn::Cl as usize], "cl")?,
+        merged_version(args[2 + CrsqlChangesColumn::Seq as usize], "seq")?,
+    ))
+}
+
+/// Refuses the merged change with `crsql_changes: <msg>`.
+unsafe fn refuse(errmsg: *mut *mut c_char, msg: String) -> Result<ResultCode, ResultCode> {
+    if let Ok(err) = CString::new(format!("crsql_changes: {}", msg)) {
+        *errmsg = err.into_raw();
+    }
+    Err(ResultCode::ERROR)
+}
+
 /// Reads a merged site_id: a non-empty blob of at most SITE_ID_LEN bytes.
 pub fn merged_site_id(v: &*mut sqlite::value) -> Result<&[u8], String> {
     if v.value_type() != sqlite::ColumnType::Blob
@@ -505,21 +523,9 @@ unsafe fn merge_insert(
 
     let insert_col = insert_col.text();
     let insert_val = args[2 + CrsqlChangesColumn::Cval as usize];
-    let versions = (|| -> Result<(i64, i64, i64, i64), String> {
-        Ok((
-            merged_version(args[2 + CrsqlChangesColumn::ColVrsn as usize], "col_version")?,
-            merged_version(args[2 + CrsqlChangesColumn::DbVrsn as usize], "db_version")?,
-            merged_version(args[2 + CrsqlChangesColumn::Cl as usize], "cl")?,
-            merged_version(args[2 + CrsqlChangesColumn::Seq as usize], "seq")?,
-        ))
-    })();
-    let (insert_col_vrsn, insert_db_vrsn, insert_cl, insert_seq) = match versions {
+    let (insert_col_vrsn, insert_db_vrsn, insert_cl, insert_seq) = match merged_versions(args) {
         Ok(v) => v,
-        Err(m) => {
-            let err = CString::new(format!("crsql_changes: {}", m))?;
-            *errmsg = err.into_raw();
-            return Err(ResultCode::ERROR);
-        }
+        Err(m) => return refuse(errmsg, m),
     };
     let insert_ts = args[2 + CrsqlChangesColumn::Ts as usize].text();
 
@@ -528,11 +534,7 @@ unsafe fn merge_insert(
     // our own clock never reached.
     let insert_site_id = match merged_site_id(&args[2 + CrsqlChangesColumn::SiteId as usize]) {
         Ok(s) => s,
-        Err(m) => {
-            let err = CString::new(format!("crsql_changes: {}", m))?;
-            *errmsg = err.into_raw();
-            return Err(ResultCode::ERROR);
-        }
+        Err(m) => return refuse(errmsg, m),
     };
 
     let mut tbl_infos = mem::ManuallyDrop::new(Box::from_raw(
@@ -555,20 +557,6 @@ unsafe fn merge_insert(
 
     let tbl_info = &mut tbl_infos[tbl_info_index];
 
-    // A change that sets a column must name one the table has, exactly as
-    // crsql_changes emits it (a peer on a newer schema sends columns this
-    // replica lacks). Deletes (even cl) and sentinels name no column. Checked
-    // before the pk lookup below, which writes a key for a new row.
-    let sets_a_column = insert_cl % 2 == 1 && insert_col != crate::c::INSERT_SENTINEL;
-    if sets_a_column && !tbl_info.non_pks.iter().any(|c| c.name == insert_col) {
-        let err = CString::new(format!(
-            "crsql_changes: table {} has no column {}",
-            insert_tbl, insert_col
-        ))?;
-        *errmsg = err.into_raw();
-        return Err(ResultCode::ERROR);
-    }
-
     let unpacked_pks = match unpack_columns(insert_pks.blob()) {
         Ok(pks) if pks.len() == tbl_info.pks.len() => pks,
         _ => {
@@ -580,6 +568,27 @@ unsafe fn merge_insert(
             return Err(ResultCode::ERROR);
         }
     };
+
+    // A change that sets a column must name one the table has, exactly as
+    // crsql_changes emits it (a peer on a newer schema sends columns this
+    // replica lacks). Deletes (even cl) and sentinels name no column. A change
+    // older than the row (lower cl) loses before its column matters, so it is
+    // let through to be ignored below, as before: a resync may re-send changes
+    // for a column this replica has since dropped. Otherwise it is refused
+    // before get_or_create_key, which would write a key for a new row.
+    let sets_a_column = insert_cl % 2 == 1 && insert_col != crate::c::INSERT_SENTINEL;
+    if sets_a_column && !tbl_info.non_pks.iter().any(|c| c.name == insert_col) {
+        let older_than_the_row = match tbl_info.get_key(db, &unpacked_pks)? {
+            Some(key) => insert_cl < get_local_cl(db, tbl_info, key)?,
+            None => false,
+        };
+        if !older_than_the_row {
+            return refuse(
+                errmsg,
+                format!("table {} has no column {}", insert_tbl, insert_col),
+            );
+        }
+    }
 
     // Get or create key as the first thing we do.
     // We'll need the key for all later operations.

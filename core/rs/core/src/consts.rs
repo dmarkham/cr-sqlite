@@ -27,4 +27,8 @@ pub const MIN_POSSIBLE_DB_VERSION: i64 = 0;
 // reject, so every later local write to that column (or delete of that row)
 // would fail. 2^62 leaves more room than any real history can use.
 pub const MAX_MERGED_VERSION: i64 = 1 << 62;
+// Where crsql_repair_versions puts a version above MAX_MERGED_VERSION: half
+// of it, so local edits of a repaired row have 2^61 steps before they reach
+// the ceiling again.
+pub const REPAIRED_VERSION: i64 = 1 << 61;
 pub const MAX_TBL_NAME_LEN: i32 = 2048;

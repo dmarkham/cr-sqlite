@@ -1,5 +1,5 @@
 extern crate alloc;
-use crate::alloc::{collections::BTreeMap, string::ToString};
+use crate::alloc::string::ToString;
 use crate::changes_vtab_write::crsql_merge_insert;
 use crate::stmt_cache::reset_cached_stmt;
 use crate::tableinfo::{crsql_ensure_table_infos_are_up_to_date, TableInfo};
@@ -665,31 +665,10 @@ pub extern "C" fn crsql_changes_rollback_to(vtab: *mut sqlite::vtab, n: c_int) -
         }
     }
 
-    let mut ordinals = unsafe {
-        mem::ManuallyDrop::new(Box::from_raw(
-            (*(*tab).pExtData).ordinalMap as *mut BTreeMap<Vec<u8>, i64>,
-        ))
-    };
+    // insert_db_version skips the crsql_db_versions write when its cache
+    // already holds a version >= the incoming one, so the caches must not
+    // remember versions whose writes were rolled back.
+    unsafe { crate::commit::clear_merge_caches((*tab).pExtData) };
 
-    let mut table_infos = unsafe {
-        mem::ManuallyDrop::new(Box::from_raw(
-            (*(*tab).pExtData).tableInfos as *mut Vec<TableInfo>,
-        ))
-    };
-    for tbl_info in table_infos.iter_mut() {
-        tbl_info.clear_cl_cache();
-    }
-
-    // insert_db_version skips the crsql_db_versions write when this cache
-    // already holds a version >= the incoming one, so it must not remember
-    // versions whose writes were rolled back.
-    let mut last_db_versions = unsafe {
-        mem::ManuallyDrop::new(Box::from_raw(
-            (*(*tab).pExtData).lastDbVersions as *mut BTreeMap<Vec<u8>, i64>,
-        ))
-    };
-    last_db_versions.clear();
-
-    ordinals.clear();
     ResultCode::OK as c_int
 }

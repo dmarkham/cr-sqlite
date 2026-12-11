@@ -259,20 +259,27 @@ An `INSERT INTO crsql_changes` is refused, and writes nothing, unless:
 
 - `col_version`, `db_version`, `cl` and `seq` are whole numbers from 0 to 2^62. A REAL holding a whole number counts, since some drivers bind large numbers as doubles. Local writes add 1 to the stored versions, so a value at the top of the i64 range would overflow and make that column impossible to update, or that row impossible to delete, on every replica it reached.
 - `site_id` is a non-empty blob of at most 16 bytes.
-- a change that sets a column (odd `cl`, `cid` not `-1`) names a column the table has, exactly as `crsql_changes` emits it. A peer on a newer schema gets `crsql_changes: table t has no column d`; keep such changes and apply them after this replica upgrades.
+- a change that sets a column (odd `cl`, `cid` not `-1`) names a column the table has, exactly as `crsql_changes` emits it. A change whose `cl` is below the row's still loses quietly, as any older change does, so a resync that re-sends changes for a column this replica has dropped does not fail. Otherwise the change is refused with `crsql_changes: table t has no column d`: from a peer on a newer schema, keep it and apply it after this replica upgrades.
 
 `crsql_set_db_version` applies the same rules to its `site_id` and `db_version`.
 
 ### Repairing a Database
 
-A database that merged out-of-range versions before merges refused them still holds them, and peers now refuse its changes for those rows. Run, on every replica:
+A database can hold versions merges now refuse: ones it merged before merges refused them, or a local edit of a value a hostile or corrupt peer placed exactly at the ceiling. Peers refuse its changes for those rows, with an error naming the field and the value. Run, on the database that holds them (and on every replica that may hold the same values):
 
 ```sql
 SELECT crsql_check_versions();   -- how many rows are affected; changes nothing
 SELECT crsql_repair_versions();  -- repairs them in one savepoint; returns the count
 ```
 
-The repair is deterministic, so replicas holding the same values repair them to the same values and still converge: `col_version` and `seq` are clamped to 0..2^62, `cl` is clamped keeping its parity (odd alive, even deleted), an out-of-range `crsql_db_versions` entry is set back to the highest in-range `db_version` the clock tables hold for that site, and out-of-range clock `db_version`s follow it. A clamped `col_version` still wins against smaller ones, so a value that won with a huge version keeps winning.
+The repair is deterministic, so replicas holding the same bad values repair them to the same values and still converge:
+
+- a `col_version` above the range becomes 2^61, leaving local edits 2^61 steps before the ceiling; a negative one becomes 0;
+- `cl` keeps its parity (odd alive, even deleted): above the range it becomes 2^61 or 2^61-1, below it 1 or 2;
+- an out-of-range `crsql_db_versions` entry is set to the highest in-range `db_version` that site's remaining clock rows hold;
+- every repaired row is re-published as this database's own change at a new local `db_version`, so peers that refused the original, or have pulled past its version, receive it.
+
+A repaired `col_version` still beats smaller ones, so a value that won with a huge version keeps winning: the repair restores sync, not the value before the bad change.
 
 ### Schema Alter Functions
 
