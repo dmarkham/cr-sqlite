@@ -1,24 +1,23 @@
 """crsql_check_versions() and crsql_repair_versions(): a database that holds
-versions outside what merges accept (0..=2^62).
+versions outside what merges accept (0..=2^62), merged before merges refused
+them.
 
-Such values come from merges made before merges refused them, or from a local
-edit of a value a hostile or corrupt peer placed at the ceiling. A col_version
-or cl near i64::MAX makes the next local UPDATE (or DELETE) overflow; a
-db_version there pins crsql_db_versions for its site; and peers refuse every
-change the database sends for those rows. The tests write the bad values
-straight into the clock tables, as such a database holds them.
+A col_version or cl near i64::MAX makes the next local UPDATE (or DELETE)
+overflow; a db_version there pins crsql_db_versions for its site; and peers
+refuse every change the database sends for those rows. The tests write the bad
+values straight into the clock tables, as such a database holds them.
 
-The repair clamps to 2^61, so local edits have 2^61 steps of room before the
-ceiling, and re-publishes every repaired row as this database's own change at a
-new db_version, so peers that refused the original pick the repaired row up.
+The repair clamps to 2^62, and re-publishes every repaired row as this
+database's own change at a new db_version, so peers that refused the original
+pick the repaired row up. Local edits never go past 2^62: a col_version there
+stays there, and a re-insert that would push cl past it is refused.
 """
 import pytest
 import sqlite3
 
 from crsql_correctness import connect, close
 
-MAX = 1 << 62          # the most a merge accepts
-REPAIRED = 1 << 61     # where the repair puts values above MAX
+MAX = 1 << 62          # the most a merge accepts, and where the repair puts values above it
 I64_MAX = (1 << 63) - 1
 SITE_1 = bytes.fromhex("00000000000000000000000000000001")
 PK_1 = b'\x01\x09\x01'
@@ -86,13 +85,10 @@ def test_an_overflowing_col_version_is_repaired_and_stays_repaired():
     peer_row(c)
     c.execute("UPDATE t__crsql_clock SET col_version = ? WHERE col_name = 'v'", (I64_MAX,))
     c.commit()
-    with pytest.raises(sqlite3.Error):
-        c.execute("UPDATE t SET v = 'local' WHERE id = 1")
-    c.rollback()
     assert check(c) == 1
     assert repair(c) == 1
     assert check(c) == 0
-    assert changes(c)['v'][0] == REPAIRED
+    assert changes(c)['v'][0] == MAX
     # room to edit: the next local writes stay in range
     for i in range(3):
         c.execute("UPDATE t SET v = ? WHERE id = 1", (f"local {i}",))
@@ -115,14 +111,17 @@ def test_an_overflowing_cl_keeps_its_parity(bad_cl, alive):
     c.commit()
     assert repair(c) == 1
     cl = c.execute("SELECT col_version FROM t__crsql_clock WHERE col_name = '-1'").fetchone()[0]
-    assert cl == (REPAIRED - 1 if alive else REPAIRED)
+    assert cl == (MAX - 1 if alive else MAX)
     assert c.execute("SELECT count(*) FROM t").fetchone()[0] == (1 if alive else 0)
     if alive:
         c.execute("DELETE FROM t WHERE id = 1")
+        c.commit()
+        assert c.execute("SELECT count(*) FROM t").fetchone()[0] == 0
     else:
-        c.execute("INSERT INTO t VALUES (1, 'back', 'again')")
-    c.commit()
-    assert c.execute("SELECT count(*) FROM t").fetchone()[0] == (0 if alive else 1)
+        # deleted at the ceiling: a re-insert would need cl 2^62+1
+        with pytest.raises(sqlite3.Error, match="causal length"):
+            c.execute("INSERT INTO t VALUES (1, 'back', 'again')")
+        c.rollback()
     assert check(c) == 0
     close(c)
 
@@ -215,26 +214,85 @@ def test_repaired_rows_reach_peers_that_already_pulled_past_them():
     close(p)
 
 
-def test_an_edit_of_a_value_at_the_ceiling_is_found_and_repaired():
-    """A merge accepts 2^62; a local edit then makes it 2^62+1, which peers
-    refuse. The check finds it and the repair brings it back, and the peer
-    then takes every change."""
-    c = node()
-    merge_all(c, [('t', PK_1, '-1', None, 1, 3, SITE_1, 1, 0, '0'),
-                  ('t', PK_1, 'v', 'x', MAX, 3, SITE_1, 1, 1, '0')])
-    assert check(c) == 0
-    c.execute("UPDATE t SET v = 'edited' WHERE id = 1")
+def test_an_edit_of_a_value_at_the_ceiling_stays_at_the_ceiling():
+    """A merge accepts col_version 2^62. A local edit keeps it at 2^62 rather than
+    going past what peers accept; a peer holding the old value at 2^62 settles the
+    tie by value, the same way on both sides."""
+    c, p = node(), node()
+    ceiling = [('t', PK_1, '-1', None, 1, 3, SITE_1, 1, 0, '0'),
+               ('t', PK_1, 'v', 'a-old', MAX, 3, SITE_1, 1, 1, '0')]
+    merge_all(c, ceiling)
+    merge_all(p, ceiling)
+    c.execute("UPDATE t SET v = 'z-edited' WHERE id = 1")
     c.commit()
-    assert check(c) == 1
-    p = node()
-    with pytest.raises(sqlite3.Error, match="col_version"):
-        merge_all(p, c.execute("SELECT * FROM crsql_changes").fetchall())
-    p.rollback()
-    assert repair(c) == 1
+    assert changes(c)['v'][0] == MAX
+    assert check(c) == 0
     merge_all(p, c.execute("SELECT * FROM crsql_changes").fetchall())
-    assert p.execute("SELECT * FROM t").fetchall() == [(1, 'edited', None)]
+    merge_all(c, p.execute("SELECT * FROM crsql_changes").fetchall())
+    assert p.execute("SELECT * FROM t").fetchall() == c.execute("SELECT * FROM t").fetchall()
     close(c)
     close(p)
+
+
+def test_a_reinsert_that_would_pass_the_ceiling_is_refused():
+    """A row deleted at cl 2^62 can't come back: cl 2^62+1 would be refused by every
+    peer. The local INSERT fails with a message, and nothing out of range is written."""
+    c = node()
+    merge_all(c, [('t', PK_1, '-1', None, MAX, 3, SITE_1, MAX, 0, '0')])
+    assert c.execute("SELECT count(*) FROM t").fetchone()[0] == 0
+    with pytest.raises(sqlite3.Error, match="causal length"):
+        c.execute("INSERT INTO t VALUES (1, 'back', 'again')")
+    c.rollback()
+    assert check(c) == 0
+    close(c)
+
+
+def test_a_repaired_cl_republishes_the_whole_row():
+    """Every change crsql_changes sends for a row carries the row's cl, so a peer
+    refused all of them. Repairing the cl re-publishes the row's columns too, or a
+    peer that pulled past them would get the row without its values."""
+    c = node()
+    peer_row(c)
+    c.execute("UPDATE t__crsql_clock SET col_version = ? WHERE col_name = '-1'", (I64_MAX,))
+    c.commit()
+    p = node()
+    for ch in c.execute("SELECT * FROM crsql_changes").fetchall():
+        try:
+            merge(p, ch)
+        except sqlite3.Error:
+            pass
+    p.commit()
+    p.execute("SELECT crsql_set_db_version(?, 3)", (SITE_1,))   # p pulled SITE_1 up to 3
+    p.commit()
+    assert repair(c) == 1
+    pull_by_site(c, p)
+    assert p.execute("SELECT * FROM t").fetchall() == c.execute("SELECT * FROM t").fetchall() == [(1, 'x', 'y')]
+    close(c)
+    close(p)
+
+
+def test_an_out_of_range_own_db_version_is_repaired(tmp_path):
+    """This database's own crsql_db_versions entry out of range: the repair lowers it
+    and the versions it gives repaired rows come from the lowered value."""
+    path = str(tmp_path / "db")
+    c = node(path)
+    c.execute("INSERT INTO t VALUES (1, 'a', 'b')")
+    c.commit()
+    c.execute("UPDATE crsql_db_versions SET db_version = ? WHERE site_id = crsql_site_id()", (I64_MAX - 5,))
+    c.execute("UPDATE t__crsql_clock SET col_version = ? WHERE col_name = 'v'", (I64_MAX,))
+    c.commit()
+    close(c)
+    c = connect(path)
+    # read it first, as an app would: the connection now caches the bad value
+    assert c.execute("SELECT crsql_db_version()").fetchone()[0] == I64_MAX - 5
+    assert check(c) == 2
+    assert repair(c) == 2
+    assert check(c) == 0
+    assert 0 < c.execute("SELECT crsql_db_version()").fetchone()[0] <= MAX
+    c.execute("UPDATE t SET v = 'later'")
+    c.commit()
+    assert check(c) == 0
+    close(c)
 
 
 def test_a_repaired_database_syncs_with_a_peer_that_refuses_bad_versions():
@@ -272,7 +330,7 @@ def test_two_replicas_holding_the_same_bad_values_converge_after_repair():
 def test_repair_drops_cached_versions_in_the_same_transaction():
     """Merges cache a row's cl and a site's db_version for the rest of the
     transaction. After a repair in the same transaction, later merges must see
-    the repaired values: a delete at cl 2^61 beats the repaired 2^61-1, and a
+    the repaired values: a delete at cl 2^62 beats the repaired 2^62-1, and a
     newer db_version from the site is recorded."""
     c = node()
     peer_row(c)
@@ -284,7 +342,7 @@ def test_repair_drops_cached_versions_in_the_same_transaction():
     # and SITE_1's db_version
     merge(c, ('t', PK_1, 'v', 'late', 1, 4, SITE_1, 1, 1, '0'))
     c.execute("SELECT crsql_repair_versions()")
-    merge(c, ('t', PK_1, '-1', None, REPAIRED, 5, SITE_1, REPAIRED, 0, '0'))
+    merge(c, ('t', PK_1, '-1', None, MAX, 5, SITE_1, MAX, 0, '0'))
     c.execute("COMMIT")
     assert c.execute("SELECT count(*) FROM t").fetchone()[0] == 0
     assert c.execute("SELECT db_version FROM crsql_db_versions WHERE site_id = ?", (SITE_1,)).fetchone()[0] == 5
