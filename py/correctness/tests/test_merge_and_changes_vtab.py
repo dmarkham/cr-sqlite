@@ -444,3 +444,38 @@ def test_set_db_version_rejects_out_of_range(bad):
     assert "db_version" in str(e.value)
     assert c.execute("SELECT * FROM crsql_db_versions").fetchall() == []
     close(c)
+
+
+@pytest.mark.parametrize("bad,shown", [
+    ((1 << 63) - 1, str((1 << 63) - 1)), (-1, "-1"), (1.5, "1.5"), ('abc', "text"), (None, "NULL"),
+    (b'\x05', "blob"),
+], ids=["i64_max", "minus_1", "fraction", "text", "null", "blob"])
+def test_version_error_shows_what_arrived(bad, shown):
+    """The refusal says what was received, so a bad peer can be found."""
+    c = range_node()
+    ch = good_change()
+    ch[4] = bad
+    with pytest.raises(sqlite3.Error) as e:
+        merge(c, tuple(ch))
+    assert "col_version" in str(e.value) and shown in str(e.value)
+    close(c)
+
+
+@pytest.mark.parametrize("site", [b'', 'abc', None, 5, bytes(17)],
+                         ids=["empty", "text", "null", "integer", "17_bytes"])
+def test_set_db_version_rejects_a_bad_site_id(site):
+    """crsql_set_db_version takes a site id the same way a merge does."""
+    c = range_node()
+    with pytest.raises(sqlite3.Error) as e:
+        c.execute("SELECT crsql_set_db_version(?, 3)", (site,))
+    assert "site_id" in str(e.value)
+    assert c.execute("SELECT * FROM crsql_db_versions").fetchall() == []
+    close(c)
+
+
+def test_set_db_version_accepts_a_site_id():
+    c = range_node()
+    c.execute("SELECT crsql_set_db_version(?, 3)", (SITE_1,))
+    c.commit()
+    assert c.execute("SELECT site_id, db_version FROM crsql_db_versions").fetchall() == [(SITE_1, 3)]
+    close(c)
