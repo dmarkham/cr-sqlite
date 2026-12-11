@@ -21,12 +21,12 @@ use alloc::string::String;
 
 use crate::consts::MAX_MERGED_VERSION;
 
-/// Reads a merged col_version, db_version, cl or seq: a whole number from 0 to
-/// MAX_MERGED_VERSION. A REAL holding a whole number counts as that integer,
+/// Reads a merged col_version, db_version, cl or seq: a whole number from `min`
+/// (0, or 1 for cl, where 0 means "no row") to MAX_MERGED_VERSION. A REAL holding a whole number counts as that integer,
 /// since some drivers bind numbers past 2^31 as doubles. Anything else (text,
 /// NULL, a blob, a fraction, a negative or a larger number) is refused with a
 /// message naming the field and what arrived.
-pub fn merged_version(v: *mut sqlite::value, name: &str) -> Result<i64, String> {
+pub fn merged_version(v: *mut sqlite::value, name: &str, min: i64) -> Result<i64, String> {
     let (n, got) = match v.value_type() {
         sqlite::ColumnType::Integer => {
             let n = v.int64();
@@ -35,7 +35,7 @@ pub fn merged_version(v: *mut sqlite::value, name: &str) -> Result<i64, String> 
         sqlite::ColumnType::Float => {
             let f = v.double();
             // Range first, so the cast cannot saturate; NaN fails both tests.
-            let whole = f >= 0.0 && f <= MAX_MERGED_VERSION as f64 && (f as i64) as f64 == f;
+            let whole = f >= min as f64 && f <= MAX_MERGED_VERSION as f64 && (f as i64) as f64 == f;
             (if whole { Some(f as i64) } else { None }, format!("{}", f))
         }
         sqlite::ColumnType::Text => (None, String::from("text")),
@@ -43,10 +43,10 @@ pub fn merged_version(v: *mut sqlite::value, name: &str) -> Result<i64, String> 
         sqlite::ColumnType::Null => (None, String::from("NULL")),
     };
     match n {
-        Some(n) if (0..=MAX_MERGED_VERSION).contains(&n) => Ok(n),
+        Some(n) if (min..=MAX_MERGED_VERSION).contains(&n) => Ok(n),
         _ => Err(format!(
-            "{} must be a whole number from 0 to {}, got {}",
-            name, MAX_MERGED_VERSION, got
+            "{} must be a whole number from {} to {}, got {}",
+            name, min, MAX_MERGED_VERSION, got
         )),
     }
 }
@@ -54,10 +54,10 @@ pub fn merged_version(v: *mut sqlite::value, name: &str) -> Result<i64, String> 
 /// The merged change's col_version, db_version, cl and seq.
 fn merged_versions(args: &[*mut sqlite::value]) -> Result<(i64, i64, i64, i64), String> {
     Ok((
-        merged_version(args[2 + CrsqlChangesColumn::ColVrsn as usize], "col_version")?,
-        merged_version(args[2 + CrsqlChangesColumn::DbVrsn as usize], "db_version")?,
-        merged_version(args[2 + CrsqlChangesColumn::Cl as usize], "cl")?,
-        merged_version(args[2 + CrsqlChangesColumn::Seq as usize], "seq")?,
+        merged_version(args[2 + CrsqlChangesColumn::ColVrsn as usize], "col_version", 0)?,
+        merged_version(args[2 + CrsqlChangesColumn::DbVrsn as usize], "db_version", 0)?,
+        merged_version(args[2 + CrsqlChangesColumn::Cl as usize], "cl", 1)?,
+        merged_version(args[2 + CrsqlChangesColumn::Seq as usize], "seq", 0)?,
     ))
 }
 

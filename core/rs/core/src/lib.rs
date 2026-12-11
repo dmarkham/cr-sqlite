@@ -1434,7 +1434,7 @@ unsafe extern "C" fn x_crsql_set_db_version(
     }
 
     let args = sqlite::args!(argc, argv);
-    let db_version = match changes_vtab_write::merged_version(args[1], "db_version") {
+    let db_version = match changes_vtab_write::merged_version(args[1], "db_version", 0) {
         Ok(v) => v,
         Err(m) => {
             ctx.result_error(&format!("crsql_set_db_version: {}", m));

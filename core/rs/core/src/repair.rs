@@ -12,17 +12,19 @@
 //! The repair is deterministic, so replicas holding the same bad values
 //! repair them to the same values and still converge:
 //!
-//! - a col_version above the range becomes REPAIRED_VERSION (2^61), leaving
-//!   local edits 2^61 steps before the ceiling; a negative one becomes 0;
+//! - a col_version above the range becomes MAX_MERGED_VERSION, where local
+//!   edits keep it (they never pass the ceiling); a negative one becomes 0;
 //! - cl (the delete sentinel's col_version) keeps its parity, odd alive and
-//!   even deleted: above the range it becomes REPAIRED_VERSION or one less,
+//!   even deleted: above the range it becomes MAX_MERGED_VERSION or one less,
 //!   below it 1 or 2 (0 would read as "no row");
 //! - an out-of-range crsql_db_versions entry is set to the highest in-range
 //!   db_version that site's remaining clock rows hold (0 if none);
 //! - every repaired clock row is re-published as this database's own change,
-//!   at a new local db_version with a new seq. Peers that refused the
-//!   original, or have pulled past its db_version, receive it again; peers
-//!   that hold the same row see an equal version and value and keep theirs.
+//!   at a new local db_version with a new seq, and so is every column of a row
+//!   whose cl was repaired (each change crsql_changes sends for a row carries
+//!   its cl, so peers refused them all). Peers that refused the originals, or
+//!   have pulled past their db_version, receive them; peers that hold the same
+//!   row see an equal version and value and keep theirs.
 
 use alloc::format;
 use alloc::string::String;
@@ -37,12 +39,11 @@ use sqlite::{sqlite3, Connection, ResultCode};
 use sqlite_nostd as sqlite;
 
 use crate::c::crsql_ExtData;
-use crate::consts::{MAX_MERGED_VERSION, REPAIRED_VERSION};
+use crate::consts::MAX_MERGED_VERSION;
 use crate::tableinfo::{crsql_ensure_table_infos_are_up_to_date, TableInfo};
 use crate::util::escape_ident;
 
 const M: i64 = MAX_MERGED_VERSION;
-const R: i64 = REPAIRED_VERSION;
 
 fn out_of_range(col: &str) -> String {
     format!("({col} < 0 OR {col} > {M})")
@@ -111,20 +112,20 @@ pub unsafe fn versions_out_of_range(
             out_of_range("db_version")
         ),
     )?;
-    let mut bad_rows = 0;
+    let mut bad_rows: Vec<i64> = Vec::with_capacity(clocks.len());
     for clock in &clocks {
-        bad_rows += count(
+        bad_rows.push(count(
             db,
             &format!("SELECT count(*) FROM {clock} WHERE {}", bad_clock_row("")),
-        )?;
+        )?);
     }
-    let n = bad_sites + bad_rows;
+    let n = bad_sites + bad_rows.iter().sum::<i64>();
     if !repair || n == 0 {
         return Ok(n);
     }
 
     let res = exec(db, "SAVEPOINT crsql_repair_versions")
-        .and_then(|_| repair_all(db, ext_data, &clocks, bad_rows > 0))
+        .and_then(|_| repair_all(db, ext_data, &clocks, &bad_rows))
         .and_then(|_| exec(db, "RELEASE crsql_repair_versions"));
     if res.is_err() {
         // Undo whatever went in and close the savepoint, even when RELEASE
@@ -143,7 +144,7 @@ unsafe fn repair_all(
     db: *mut sqlite3,
     ext_data: *mut crsql_ExtData,
     clocks: &[String],
-    any_bad_rows: bool,
+    bad_rows: &[i64],
 ) -> Result<(), String> {
     // crsql_db_versions first, from the clock rows that stay the site's:
     // the bad ones are re-published below as this database's own.
@@ -172,26 +173,56 @@ unsafe fn repair_all(
         ),
     )?;
 
-    if !any_bad_rows {
+    if bad_rows.iter().all(|n| *n == 0) {
         return Ok(());
     }
+
+    // This database's own entry may have been among those lowered, and the
+    // connection caches it: read it again before taking a version from it.
+    if (*ext_data).versionGuardEnlisted == 0 {
+        crate::db_version::reload_db_version(db, ext_data)?;
+    }
     let version = crate::db_version::next_db_version(db, ext_data)?;
-    for clock in clocks {
+    if version > M {
+        return Err(format!(
+            "this database's own db_version is out of range ({}); run crsql_repair_versions \
+             in a transaction of its own",
+            version
+        ));
+    }
+
+    let sentinel = crate::c::DELETE_SENTINEL;
+    for (clock, n) in clocks.iter().zip(bad_rows) {
+        if *n == 0 {
+            continue;
+        }
+        // The columns of a row whose cl is repaired: re-published as they are.
+        exec(
+            db,
+            &format!(
+                "UPDATE {clock} SET
+                   db_version = {version},
+                   site_id = 0,
+                   seq = crsql_increment_and_get_seq()
+                 WHERE col_name != '{sentinel}' AND NOT {bad}
+                   AND key IN (SELECT key FROM {clock} WHERE col_name = '{sentinel}' AND {bad})",
+                bad = bad_clock_row("")
+            ),
+        )?;
         exec(
             db,
             &format!(
                 "UPDATE {clock} SET
                    col_version = CASE
-                     WHEN col_name = '{sentinel}' AND col_version > {M} THEN {R} - (col_version & 1)
+                     WHEN col_name = '{sentinel}' AND col_version > {M} THEN {M} - (col_version & 1)
                      WHEN col_name = '{sentinel}' AND col_version < 0 THEN 2 - (col_version & 1)
-                     WHEN col_version > {M} THEN {R}
+                     WHEN col_version > {M} THEN {M}
                      WHEN col_version < 0 THEN 0
                      ELSE col_version END,
                    db_version = {version},
                    site_id = 0,
                    seq = crsql_increment_and_get_seq()
                  WHERE {bad}",
-                sentinel = crate::c::DELETE_SENTINEL,
                 bad = bad_clock_row("")
             ),
         )?;

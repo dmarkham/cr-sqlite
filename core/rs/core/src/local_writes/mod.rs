@@ -113,7 +113,24 @@ fn mark_new_pk_row_created(
     };
     reset_cached_stmt(mark_locally_created_stmt.stmt)
         .map_err(|_e| "failed to reset cached stmt")?;
-    result
+    result.and_then(cl_within_ceiling)
+}
+
+/// A causal length a local write produced. Peers refuse a cl above
+/// MAX_MERGED_VERSION, so a write that would produce one (only possible when a
+/// peer sent a cl at the ceiling) is refused here instead; the statement's
+/// changes are rolled back with it. A col_version stays at the ceiling
+/// instead (see get_update_clock_stmt), but a cl can't: its parity says
+/// whether the row is alive.
+pub(crate) fn cl_within_ceiling(cl: i64) -> Result<i64, String> {
+    if cl > crate::consts::MAX_MERGED_VERSION {
+        return Err(alloc::format!(
+            "crsql: this row's causal length would pass {}, the most peers accept; \
+             a peer sent one at that ceiling, and the row can't be deleted or re-inserted again",
+            crate::consts::MAX_MERGED_VERSION
+        ));
+    }
+    Ok(cl)
 }
 
 fn bump_seq(ext_data: *mut crsql_ExtData) -> c_int {
@@ -319,5 +336,5 @@ fn mark_locally_deleted(
     reset_cached_stmt(mark_locally_deleted_stmt.stmt)
         .map_err(|_e| "failed to reset cached stmt")?;
 
-    result
+    result.and_then(cl_within_ceiling)
 }

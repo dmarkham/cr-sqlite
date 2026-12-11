@@ -22,13 +22,10 @@ pub const ROWID_SLAB_SIZE: i64 = 10000000000000;
 // million entries per second for 3,000 centuries.
 pub const MIN_POSSIBLE_DB_VERSION: i64 = 0;
 // The largest col_version, db_version, causal length or seq a merge (or
-// crsql_set_db_version) accepts. Local writes add 1 to the stored versions;
-// a value at i64::MAX would overflow into a REAL that the STRICT clock tables
-// reject, so every later local write to that column (or delete of that row)
-// would fail. 2^62 leaves more room than any real history can use.
+// crsql_set_db_version) accepts, and the most a local write produces: a
+// col_version stays here rather than passing it, and a write that would push
+// a cl past it is refused. Without a ceiling a merged value at i64::MAX would
+// overflow on the next local write into a REAL that the STRICT clock tables
+// reject. 2^62 leaves more room than any real history can use.
 pub const MAX_MERGED_VERSION: i64 = 1 << 62;
-// Where crsql_repair_versions puts a version above MAX_MERGED_VERSION: half
-// of it, so local edits of a repaired row have 2^61 steps before they reach
-// the ceiling again.
-pub const REPAIRED_VERSION: i64 = 1 << 61;
 pub const MAX_TBL_NAME_LEN: i32 = 2048;
