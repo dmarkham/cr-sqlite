@@ -479,3 +479,50 @@ def test_set_db_version_accepts_a_site_id():
     c.commit()
     assert c.execute("SELECT site_id, db_version FROM crsql_db_versions").fetchall() == [(SITE_1, 3)]
     close(c)
+
+
+def dropped_column_node():
+    """t had a column d; it was dropped, and row 1 was deleted and re-inserted
+    since (local cl 3)."""
+    c = connect(":memory:")
+    c.execute("CREATE TABLE t (id INTEGER PRIMARY KEY NOT NULL, v, d)")
+    c.execute("SELECT crsql_as_crr('t')")
+    c.execute("INSERT INTO t VALUES (1, 'a', 'b')")
+    c.commit()
+    c.execute("SELECT crsql_begin_alter('t')")
+    c.execute("ALTER TABLE t DROP COLUMN d")
+    c.execute("SELECT crsql_commit_alter('t')")
+    c.commit()
+    c.execute("DELETE FROM t WHERE id = 1")
+    c.execute("INSERT INTO t VALUES (1, 'again')")
+    c.commit()
+    return c
+
+
+def test_an_old_change_for_a_dropped_column_is_ignored_like_any_older_change():
+    """A change whose cl is below the row's loses before its column matters, as
+    it did before columns were checked: a full resync that re-sends it must not
+    fail."""
+    c = dropped_column_node()
+    before = merge_state(c)
+    merge(c, ('t', PK_1, 'd', 'old', 1, 1, SITE_1, 1, 0, '0'))
+    c.commit()
+    assert c.execute("SELECT * FROM t").fetchall() == [(1, 'again')]
+    assert merge_state(c)[:3] == before[:3]
+    close(c)
+
+
+def test_a_current_change_for_a_dropped_column_is_refused_without_a_key():
+    """At or above the row's cl, or for a row this replica never had, the
+    unknown column is refused and no pk key is created."""
+    c = dropped_column_node()
+    with pytest.raises(sqlite3.Error, match="no column d"):
+        merge(c, ('t', PK_1, 'd', 'new', 1, 9, SITE_1, 3, 0, '0'))
+    c.rollback()
+    pk_2 = b'\x01\x09\x02'
+    before = merge_state(c)
+    with pytest.raises(sqlite3.Error, match="no column d"):
+        merge(c, ('t', pk_2, 'd', 'new', 1, 9, SITE_1, 1, 0, '0'))
+    c.rollback()
+    assert merge_state(c) == before
+    close(c)
