@@ -295,6 +295,64 @@ def test_an_out_of_range_own_db_version_is_repaired(tmp_path):
     close(c)
 
 
+def test_an_out_of_range_own_entry_alone_is_repaired_and_reloaded(tmp_path):
+    """Only this database's crsql_db_versions entry is out of range, no clock row.
+    The repair still reloads the version the connection cached, so the next local
+    write takes one from the repaired entry."""
+    path = str(tmp_path / "db")
+    c = node(path)
+    c.execute("INSERT INTO t VALUES (1, 'a', 'b')")
+    c.commit()
+    c.execute("UPDATE crsql_db_versions SET db_version = ? WHERE site_id = crsql_site_id()", (I64_MAX,))
+    c.commit()
+    close(c)
+    c = connect(path)
+    assert c.execute("SELECT crsql_db_version()").fetchone()[0] == I64_MAX
+    assert check(c) == 1
+    assert repair(c) == 1
+    c.execute("INSERT INTO t VALUES (2, 'c', 'd')")
+    c.commit()
+    assert check(c) == 0
+    assert c.execute("SELECT crsql_db_version()").fetchone()[0] <= MAX
+    close(c)
+
+
+def test_an_out_of_range_own_entry_is_raised_above_any_real_history(tmp_path):
+    """Peers may have pulled this database's changes up to any in-range version.
+    Its repaired entry starts at 2^61 at least, so what it re-publishes, and every
+    later change, comes after anything they hold."""
+    path = str(tmp_path / "db")
+    c = node(path)
+    c.execute("INSERT INTO t VALUES (1, 'a', 'b')")
+    c.commit()
+    c.execute("UPDATE crsql_db_versions SET db_version = ? WHERE site_id = crsql_site_id()", (I64_MAX,))
+    c.execute("UPDATE t__crsql_clock SET seq = -1 WHERE col_name = 'v'")
+    c.commit()
+    close(c)
+    c = connect(path)
+    c.execute("SELECT crsql_db_version()").fetchone()
+    assert repair(c) == 2
+    assert changes(c)['v'][1] > 1 << 61
+    assert c.execute("SELECT crsql_db_version()").fetchone()[0] > 1 << 61
+    close(c)
+
+
+def test_a_sentinel_at_zero_is_found_and_repaired_as_deleted():
+    """A sentinel col_version (the row's cl) of 0, which merges now refuse, reads as
+    "no row". The check finds it, and the repair makes it 2: deleted."""
+    c = node()
+    peer_row(c)
+    c.execute("DELETE FROM t WHERE id = 1")
+    c.commit()
+    c.execute("UPDATE t__crsql_clock SET col_version = 0 WHERE col_name = '-1'")
+    c.commit()
+    assert check(c) == 1
+    assert repair(c) == 1
+    assert c.execute("SELECT col_version FROM t__crsql_clock WHERE col_name = '-1'").fetchone()[0] == 2
+    assert c.execute("SELECT DISTINCT cl FROM crsql_changes").fetchall() == [(2,)]
+    close(c)
+
+
 def test_a_repaired_database_syncs_with_a_peer_that_refuses_bad_versions():
     c = node()
     peer_row(c)

@@ -331,9 +331,11 @@ def good_change():
 
 @pytest.mark.parametrize("field", list(VERSION_FIELDS))
 @pytest.mark.parametrize("bad", [
-    (1 << 63) - 1, MAX_MERGED_VERSION + 1, -1, -(1 << 63), 'abc', '5', None, b'\x05', 1.5, 1e300,
-], ids=["i64_max", "max_plus_1", "minus_1", "i64_min", "text", "numeric_text", "null", "blob",
-        "fraction", "huge_real"])
+    (1 << 63) - 1, MAX_MERGED_VERSION + 1, -1, -(1 << 63), 'abc', ' 5', '5.0', '+5', '0x5', '',
+    str(MAX_MERGED_VERSION + 1), None, b'\x05', 1.5, 1e300,
+], ids=["i64_max", "max_plus_1", "minus_1", "i64_min", "text", "padded_text", "decimal_text",
+        "signed_text", "hex_text", "empty_text", "text_past_max", "null", "blob", "fraction",
+        "huge_real"])
 def test_merge_rejects_out_of_range_versions(field, bad):
     """A version outside 0..=2^62, or not a whole number, is refused and writes nothing."""
     c = range_node()
@@ -537,4 +539,33 @@ def test_merge_refuses_cl_zero():
         merge(c, ('t', PK_1, '-1', None, 0, 5, SITE_1, 0, 0, '0'))
     c.rollback()
     assert merge_state(c) == before
+    close(c)
+
+
+@pytest.mark.parametrize("field", ["col_version", "db_version", "seq"])
+@pytest.mark.parametrize("ok", ['0', '7', str(MAX_MERGED_VERSION)], ids=["zero", "seven", "max"])
+def test_merge_accepts_versions_as_whole_number_text(field, ok):
+    """Some transports send 64-bit integers as strings (JSON for JavaScript). Text
+    that is exactly a whole number in range counts as that number."""
+    c = range_node()
+    ch = good_change()
+    ch[VERSION_FIELDS[field]] = ok
+    merge(c, tuple(ch))
+    c.commit()
+    assert c.execute("SELECT v FROM t").fetchall() == [('x',)]
+    close(c)
+
+
+@pytest.mark.parametrize("col_version,cl,alive", [(0, 4, False), (3, 2, False), (2, 1, True), (8, 5, True)],
+                         ids=["zero_vs_deleted", "odd_vs_deleted", "even_vs_alive", "big_vs_alive"])
+def test_a_sentinel_change_takes_its_cl_as_its_col_version(col_version, cl, alive):
+    """A sentinel ('-1') change's col_version is the row's cl in everything
+    crsql_changes sends. A change where they differ is stored at its cl, so a
+    col_version can't plant cl 0 or flip a row between alive and deleted."""
+    c = range_node()
+    merge(c, ('t', PK_1, '-1', None, col_version, 5, SITE_1, cl, 0, '0'))
+    c.commit()
+    assert c.execute("SELECT col_version FROM t__crsql_clock WHERE col_name = '-1'").fetchone()[0] == cl
+    assert c.execute("SELECT count(*) FROM t").fetchone()[0] == (1 if alive else 0)
+    assert c.execute("SELECT DISTINCT cl FROM crsql_changes").fetchall() == [(cl,)]
     close(c)
