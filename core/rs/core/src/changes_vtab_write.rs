@@ -25,28 +25,44 @@ use crate::consts::MAX_MERGED_VERSION;
 /// MAX_MERGED_VERSION. A REAL holding a whole number counts as that integer,
 /// since some drivers bind numbers past 2^31 as doubles. Anything else (text,
 /// NULL, a blob, a fraction, a negative or a larger number) is refused with a
-/// message naming the field.
+/// message naming the field and what arrived.
 pub fn merged_version(v: *mut sqlite::value, name: &str) -> Result<i64, String> {
-    let n = match v.value_type() {
-        sqlite::ColumnType::Integer => Some(v.int64()),
+    let (n, got) = match v.value_type() {
+        sqlite::ColumnType::Integer => {
+            let n = v.int64();
+            (Some(n), format!("{}", n))
+        }
         sqlite::ColumnType::Float => {
             let f = v.double();
             // Range first, so the cast cannot saturate; NaN fails both tests.
-            if f >= 0.0 && f <= MAX_MERGED_VERSION as f64 && (f as i64) as f64 == f {
-                Some(f as i64)
-            } else {
-                None
-            }
+            let whole = f >= 0.0 && f <= MAX_MERGED_VERSION as f64 && (f as i64) as f64 == f;
+            (if whole { Some(f as i64) } else { None }, format!("{}", f))
         }
-        _ => None,
+        sqlite::ColumnType::Text => (None, String::from("text")),
+        sqlite::ColumnType::Blob => (None, String::from("a blob")),
+        sqlite::ColumnType::Null => (None, String::from("NULL")),
     };
     match n {
         Some(n) if (0..=MAX_MERGED_VERSION).contains(&n) => Ok(n),
         _ => Err(format!(
-            "{} must be a whole number from 0 to {}",
-            name, MAX_MERGED_VERSION
+            "{} must be a whole number from 0 to {}, got {}",
+            name, MAX_MERGED_VERSION, got
         )),
     }
+}
+
+/// Reads a merged site_id: a non-empty blob of at most SITE_ID_LEN bytes.
+pub fn merged_site_id(v: &*mut sqlite::value) -> Result<&[u8], String> {
+    if v.value_type() != sqlite::ColumnType::Blob
+        || v.bytes() == 0
+        || v.bytes() > crate::consts::SITE_ID_LEN
+    {
+        return Err(format!(
+            "site_id must be a non-empty blob of at most {} bytes",
+            crate::consts::SITE_ID_LEN
+        ));
+    }
+    Ok(v.blob())
 }
 
 /**
@@ -505,25 +521,19 @@ unsafe fn merge_insert(
             return Err(ResultCode::ERROR);
         }
     };
-    let insert_site_id = args[2 + CrsqlChangesColumn::SiteId as usize];
     let insert_ts = args[2 + CrsqlChangesColumn::Ts as usize].text();
-
-    if insert_site_id.bytes() > crate::consts::SITE_ID_LEN {
-        let err = CString::new("crsql - site id exceeded max length")?;
-        *errmsg = err.into_raw();
-        return Err(ResultCode::ERROR);
-    }
 
     // Every merged change must say where it came from: its db_version is recorded for
     // that site, and a change with no site would be attributed to us at a db_version
     // our own clock never reached.
-    if insert_site_id.bytes() == 0 || insert_site_id.value_type() != sqlite::ColumnType::Blob {
-        let err = CString::new("crsql_changes: site_id must be a non-empty blob")?;
-        *errmsg = err.into_raw();
-        return Err(ResultCode::ERROR);
-    }
-
-    let insert_site_id = insert_site_id.blob();
+    let insert_site_id = match merged_site_id(&args[2 + CrsqlChangesColumn::SiteId as usize]) {
+        Ok(s) => s,
+        Err(m) => {
+            let err = CString::new(format!("crsql_changes: {}", m))?;
+            *errmsg = err.into_raw();
+            return Err(ResultCode::ERROR);
+        }
+    };
 
     let mut tbl_infos = mem::ManuallyDrop::new(Box::from_raw(
         (*(*tab).pExtData).tableInfos as *mut Vec<TableInfo>,

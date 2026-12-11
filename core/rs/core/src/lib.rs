@@ -36,6 +36,7 @@ pub mod pack_columns;
 #[cfg(not(feature = "test"))]
 mod pack_columns;
 mod pin;
+mod repair;
 mod sha;
 mod stmt_cache;
 #[cfg(feature = "test")]
@@ -547,6 +548,38 @@ pub extern "C" fn sqlite3_crsqlcore_init(
 
     let rc = db
         .create_function_v2(
+            "crsql_check_versions",
+            0,
+            sqlite::UTF8 | sqlite::DIRECTONLY,
+            Some(ext_data as *mut c_void),
+            Some(x_crsql_check_versions),
+            None,
+            None,
+            None,
+        )
+        .unwrap_or(ResultCode::ERROR);
+    if rc != ResultCode::OK {
+        return init_failed_with_ext_data(db, ext_data);
+    }
+
+    let rc = db
+        .create_function_v2(
+            "crsql_repair_versions",
+            0,
+            sqlite::UTF8 | sqlite::DIRECTONLY,
+            Some(ext_data as *mut c_void),
+            Some(x_crsql_repair_versions),
+            None,
+            None,
+            None,
+        )
+        .unwrap_or(ResultCode::ERROR);
+    if rc != ResultCode::OK {
+        return init_failed_with_ext_data(db, ext_data);
+    }
+
+    let rc = db
+        .create_function_v2(
             "crsql_get_ts",
             -1,
             sqlite::UTF8,
@@ -726,6 +759,8 @@ const EXT_DATA_FUNCTIONS: &[(&str, c_int)] = &[
     ("crsql_cache_db_version", 1),
     ("crsql_test_mark_init_failed", 0),
     ("crsql_set_db_version", -1),
+    ("crsql_check_versions", 0),
+    ("crsql_repair_versions", 0),
     ("crsql_get_ts", -1),
     ("crsql_begin_alter", -1),
     ("crsql_commit_alter", -1),
@@ -1406,7 +1441,13 @@ unsafe extern "C" fn x_crsql_set_db_version(
             return;
         }
     };
-    let site_id = args[0].blob();
+    let site_id = match changes_vtab_write::merged_site_id(&args[0]) {
+        Ok(s) => s,
+        Err(m) => {
+            ctx.result_error(&format!("crsql_set_db_version: {}", m));
+            return;
+        }
+    };
     let ext_data = ctx.user_data() as *mut c::crsql_ExtData;
 
     let ret = insert_db_version(ext_data, site_id, db_version);
@@ -1415,6 +1456,37 @@ unsafe extern "C" fn x_crsql_set_db_version(
         return;
     }
     ctx.result_text_static("OK");
+}
+
+/// `SELECT crsql_check_versions()`: how many clock rows and crsql_db_versions
+/// rows hold a version outside what merges accept. Changes nothing.
+unsafe extern "C" fn x_crsql_check_versions(
+    ctx: *mut sqlite::context,
+    _argc: i32,
+    _argv: *mut *mut sqlite::value,
+) {
+    versions_out_of_range(ctx, false);
+}
+
+/// `SELECT crsql_repair_versions()`: brings those versions into range (see
+/// repair.rs) and returns how many rows it repaired.
+unsafe extern "C" fn x_crsql_repair_versions(
+    ctx: *mut sqlite::context,
+    _argc: i32,
+    _argv: *mut *mut sqlite::value,
+) {
+    versions_out_of_range(ctx, true);
+}
+
+unsafe fn versions_out_of_range(ctx: *mut sqlite::context, repair: bool) {
+    if reject_if_init_failed(ctx) {
+        return;
+    }
+    let ext_data = ctx.user_data() as *mut c::crsql_ExtData;
+    match repair::versions_out_of_range(ctx.db_handle(), ext_data, repair) {
+        Ok(n) => ctx.result_int64(n),
+        Err(m) => ctx.result_error(&m),
+    }
 }
 
 /**

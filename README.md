@@ -250,6 +250,29 @@ cargo run -- ../core/dist/crsqlite
 | `crsql_version()` | Return the cr-sqlite version integer |
 | `crsql_config_set(name, value)` | Set a configuration option |
 | `crsql_set_debug(enabled)` | Enable/disable debug logging |
+| `crsql_check_versions()` | Count clock and `crsql_db_versions` rows holding a version merges would refuse |
+| `crsql_repair_versions()` | Bring those versions back into range; returns the number of rows repaired |
+
+### What a Merge Accepts
+
+An `INSERT INTO crsql_changes` is refused, and writes nothing, unless:
+
+- `col_version`, `db_version`, `cl` and `seq` are whole numbers from 0 to 2^62. A REAL holding a whole number counts, since some drivers bind large numbers as doubles. Local writes add 1 to the stored versions, so a value at the top of the i64 range would overflow and make that column impossible to update, or that row impossible to delete, on every replica it reached.
+- `site_id` is a non-empty blob of at most 16 bytes.
+- a change that sets a column (odd `cl`, `cid` not `-1`) names a column the table has, exactly as `crsql_changes` emits it. A peer on a newer schema gets `crsql_changes: table t has no column d`; keep such changes and apply them after this replica upgrades.
+
+`crsql_set_db_version` applies the same rules to its `site_id` and `db_version`.
+
+### Repairing a Database
+
+A database that merged out-of-range versions before merges refused them still holds them, and peers now refuse its changes for those rows. Run, on every replica:
+
+```sql
+SELECT crsql_check_versions();   -- how many rows are affected; changes nothing
+SELECT crsql_repair_versions();  -- repairs them in one savepoint; returns the count
+```
+
+The repair is deterministic, so replicas holding the same values repair them to the same values and still converge: `col_version` and `seq` are clamped to 0..2^62, `cl` is clamped keeping its parity (odd alive, even deleted), an out-of-range `crsql_db_versions` entry is set back to the highest in-range `db_version` the clock tables hold for that site, and out-of-range clock `db_version`s follow it. A clamped `col_version` still wins against smaller ones, so a value that won with a huge version keeps winning.
 
 ### Schema Alter Functions
 
