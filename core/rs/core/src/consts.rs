@@ -33,7 +33,9 @@ pub const MIN_POSSIBLE_DB_VERSION: i64 = 0;
 // (TableInfo::get_update_clock_stmt, get_move_non_pk_col_stmt) cap
 // col_version with min(); create, re-insert and delete check the cl they
 // return (local_writes::cl_within_ceiling); the plain inserts, backfill and
-// resurrect write constants (1 or 0); and crsql_repair_versions clamps to it.
+// resurrect write constants (1 or 0); every local db_version comes from
+// db_version::next_db_version or peek_next_db_version, which refuse one past
+// it; and crsql_repair_versions clamps to it.
 // A new statement that writes col_version, cl or db_version must do one of
 // these.
 pub const MAX_MERGED_VERSION: i64 = 1 << 62;

@@ -14,9 +14,10 @@
 //!
 //! - a col_version above the range becomes MAX_MERGED_VERSION, where local
 //!   edits keep it (they never pass the ceiling); a negative one becomes 0;
-//! - cl (the delete sentinel's col_version) keeps its parity, odd alive and
-//!   even deleted: above the range it becomes MAX_MERGED_VERSION or one less,
-//!   below it 1 or 2 (0 would read as "no row");
+//! - cl (the delete sentinel's col_version) above the range keeps its parity,
+//!   odd alive and even deleted, and becomes MAX_MERGED_VERSION or one less;
+//!   below 1 its parity says nothing (0 reads as "no row"), so it becomes 1
+//!   if the row is in the table and 2 if not;
 //! - an out-of-range crsql_db_versions entry is set to the highest in-range
 //!   db_version that site's remaining clock rows hold (0 if none); this
 //!   database's own entry to at least 2^61, above any real history, so what it
@@ -68,6 +69,26 @@ fn bad_clock_row(t: &str) -> String {
     )
 }
 
+/// Whether the row of the clock row being updated is in its table, as SQL;
+/// a cl below 1 says nothing about that, so the repair asks the table.
+fn in_table(t: &TableInfo) -> String {
+    let tbl = escape_ident(&t.tbl_name);
+    let clock = format!("\"{tbl}__crsql_clock\"");
+    let join = t
+        .pks
+        .iter()
+        .map(|c| {
+            let c = escape_ident(&c.name);
+            format!("b.\"{c}\" = p.\"{c}\"")
+        })
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    format!(
+        "EXISTS (SELECT 1 FROM \"{tbl}__crsql_pks\" p JOIN \"{tbl}\" b ON {join} \
+         WHERE p.__crsql_key = {clock}.key)"
+    )
+}
+
 fn count(db: *mut sqlite3, sql: &str) -> Result<i64, String> {
     let stmt = db
         .prepare_v2(sql)
@@ -100,14 +121,15 @@ pub unsafe fn versions_out_of_range(
             .unwrap_or_else(|| format!("{}", db.errmsg().unwrap_or_default()));
         return Err(format!("failed to load the crr table infos: {}", why));
     }
-    let clocks: Vec<String> = {
+    let tables: Vec<(String, String)> = {
         let tbl_infos =
             mem::ManuallyDrop::new(Box::from_raw((*ext_data).tableInfos as *mut Vec<TableInfo>));
         tbl_infos
             .iter()
-            .map(|t| format!("\"{}__crsql_clock\"", escape_ident(&t.tbl_name)))
+            .map(|t| (format!("\"{}__crsql_clock\"", escape_ident(&t.tbl_name)), in_table(t)))
             .collect()
     };
+    let clocks: Vec<String> = tables.iter().map(|(clock, _)| clock.clone()).collect();
 
     let bad_sites = count(
         db,
@@ -128,10 +150,19 @@ pub unsafe fn versions_out_of_range(
         return Ok(n);
     }
 
+    let guard_was_enlisted = (*ext_data).versionGuardEnlisted != 0;
     let res = exec(db, "SAVEPOINT crsql_repair_versions")
-        .and_then(|_| repair_all(db, ext_data, &clocks, &bad_rows))
+        .and_then(|_| repair_all(db, ext_data, &tables, &bad_rows))
         .and_then(|_| exec(db, "RELEASE crsql_repair_versions"));
     if res.is_err() {
+        // A db_version the repair took went with everything it wrote. Let go
+        // of it, or the commit (the RELEASE below in autocommit, the caller's
+        // COMMIT otherwise) would try to persist it below the entry the
+        // ROLLBACK TO put back, fail, and leave the transaction open.
+        if !guard_was_enlisted {
+            (*ext_data).versionGuardEnlisted = 0;
+            (*ext_data).pendingDbVersion = -1;
+        }
         // Undo whatever went in and close the savepoint, even when RELEASE
         // itself failed. If SAVEPOINT failed there is nothing to undo and
         // these fail harmlessly.
@@ -147,9 +178,10 @@ pub unsafe fn versions_out_of_range(
 unsafe fn repair_all(
     db: *mut sqlite3,
     ext_data: *mut crsql_ExtData,
-    clocks: &[String],
+    tables: &[(String, String)],
     bad_rows: &[i64],
 ) -> Result<(), String> {
+    let clocks: Vec<&String> = tables.iter().map(|(clock, _)| clock).collect();
     // crsql_db_versions first, from the clock rows that stay the site's:
     // the bad ones are re-published below as this database's own.
     let site_versions = if clocks.is_empty() {
@@ -199,17 +231,11 @@ unsafe fn repair_all(
         return Ok(());
     }
 
+    // Refused when this database's own changes already reach the ceiling.
     let version = crate::db_version::next_db_version(db, ext_data)?;
-    if version > M {
-        return Err(format!(
-            "this database's own db_version is out of range ({}); run crsql_repair_versions \
-             in a transaction of its own",
-            version
-        ));
-    }
 
     let sentinel = crate::c::DELETE_SENTINEL;
-    for (clock, n) in clocks.iter().zip(bad_rows) {
+    for ((clock, in_table), n) in tables.iter().zip(bad_rows) {
         if *n == 0 {
             continue;
         }
@@ -232,7 +258,8 @@ unsafe fn repair_all(
                 "UPDATE {clock} SET
                    col_version = CASE
                      WHEN col_name = '{sentinel}' AND col_version > {M} THEN {M} - (col_version & 1)
-                     WHEN col_name = '{sentinel}' AND col_version < 1 THEN 2 - (col_version & 1)
+                     WHEN col_name = '{sentinel}' AND col_version < 1 THEN
+                       CASE WHEN {in_table} THEN 1 ELSE 2 END
                      WHEN col_version > {M} THEN {M}
                      WHEN col_version < 0 THEN 0
                      ELSE col_version END,

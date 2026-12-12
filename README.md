@@ -257,13 +257,13 @@ cargo run -- ../core/dist/crsqlite
 
 An `INSERT INTO crsql_changes` is refused, and writes nothing, unless:
 
-- `col_version`, `db_version` and `seq` are whole numbers from 0 to 2^62, and `cl` from 1 to 2^62 (0 means "no row"). A REAL holding a whole number counts, since some drivers bind large numbers as doubles, and so does text that is exactly a whole number, since some transports send 64-bit integers as strings. A sentinel change (`cid` `-1`) is stored at its `cl`, whatever its `col_version` says. Without a ceiling, a merged value at the top of the i64 range overflowed on the next local write and made that column impossible to update, or that row impossible to delete, on every replica it reached.
+- `col_version`, `db_version` and `seq` are whole numbers from 0 to 2^62, and `cl` from 1 to 2^62 (0 means "no row"). A REAL holding a whole number counts, since some drivers bind large numbers as doubles, and so does text that is exactly a whole number, since some transports send 64-bit integers as strings. A delete (even `cl`) names no column: whatever its `cid`, it is stored as the sentinel (`cid` `-1`), and a sentinel change is stored at its `cl`, whatever its `col_version` says. Without a ceiling, a merged value at the top of the i64 range overflowed on the next local write and made that column impossible to update, or that row impossible to delete, on every replica it reached.
 - `site_id` is a non-empty blob of at most 16 bytes.
 - a change that sets a column (odd `cl`, `cid` not `-1`) names a column the table has, exactly as `crsql_changes` emits it. A change whose `cl` is below the row's still loses quietly, as any older change does. Otherwise it is refused with `crsql_changes: table t has no column d`, as it was refused before (with `SQL logic error`). From a peer on a newer schema, keep it and apply it after this replica upgrades; for a column this replica has dropped, skip it.
 
 `crsql_set_db_version` applies the same rules to its `site_id` and `db_version`.
 
-Local writes never go past the ceiling, so peers never refuse what a replica sends: a `col_version` at 2^62 stays there (a tie at 2^62 is settled by value, the same way everywhere), and a write that would push a `cl` past it (re-inserting a row a peer deleted at cl 2^62) is refused with a message.
+Local writes never go past the ceiling, so peers never refuse what a replica sends: a `col_version` at 2^62 stays there (a tie at 2^62 is settled by value, the same way everywhere), a write that would push a `cl` past it (re-inserting a row a peer deleted at cl 2^62) is refused with a message, and so is any local write once this database's own `db_version` has reached 2^62 or is out of range. `crsql_repair_versions()` repairs an out-of-range `db_version`; once this database's own changes reach 2^62 it has no version left to write under.
 
 ### Repairing a Database
 
@@ -277,9 +277,11 @@ SELECT crsql_repair_versions();  -- repairs them in one savepoint; returns the s
 The repair is deterministic, so replicas holding the same bad values repair them to the same values and still converge:
 
 - a `col_version` above the range becomes 2^62; a negative one becomes 0;
-- `cl` keeps its parity (odd alive, even deleted): above the range it becomes 2^62-1 or 2^62, below 1 it becomes 1 or 2 (0, "no row", becomes 2);
+- `cl` above the range keeps its parity (odd alive, even deleted) and becomes 2^62-1 or 2^62; below 1 its parity says nothing (0 reads as "no row"), so it becomes 1 if the row is in the table and 2 if not;
 - an out-of-range `crsql_db_versions` entry is set to the highest in-range `db_version` that site's remaining clock rows hold; this database's own entry to at least 2^61, so what it re-publishes comes after anything peers have pulled from it;
 - every repaired row is re-published as this database's own change at a new local `db_version`, together with the columns of any row whose `cl` was repaired (each change for a row carries its `cl`, so peers refused them all). Peers that refused the originals, or have pulled past their version, receive them. These re-published columns are not in the count.
+
+A repair that fails part way undoes all of it and leaves the transaction as it found it.
 
 A repaired `col_version` still beats smaller ones, so a value that won with a huge version keeps winning: the repair restores sync, not the value before the bad change.
 

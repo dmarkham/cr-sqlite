@@ -535,10 +535,17 @@ unsafe fn merge_insert(
         Ok(v) => v,
         Err(m) => return refuse(errmsg, m),
     };
-    // A sentinel's col_version is the row's cl in everything crsql_changes
-    // sends, and the merge stores it as the sentinel's clock value. Take the
-    // cl, so a mismatched change can't plant cl 0 ("no row") or flip a row
-    // between alive and deleted.
+    // A delete (even cl) names no column: crsql_changes sends it as the
+    // sentinel, whatever cid another sender puts on it. A sentinel's
+    // col_version is the row's cl in everything crsql_changes sends, and the
+    // merge stores it as the sentinel's clock value. Take the cl, so a
+    // mismatched change can't plant cl 0 ("no row") or flip a row between
+    // alive and deleted.
+    let insert_col = if insert_cl % 2 == 0 {
+        crate::c::DELETE_SENTINEL
+    } else {
+        insert_col
+    };
     let insert_col_vrsn = if insert_col == crate::c::INSERT_SENTINEL {
         insert_cl
     } else {

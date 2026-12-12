@@ -14,7 +14,7 @@ use sqlite_nostd as sqlite;
 
 use crate::c::crsql_ExtData;
 use crate::c::crsql_enlist_db_version;
-use crate::consts::MIN_POSSIBLE_DB_VERSION;
+use crate::consts::{MAX_MERGED_VERSION, MIN_POSSIBLE_DB_VERSION};
 use crate::consts::SITE_ID_LEN;
 use crate::stmt_cache::reset_cached_stmt;
 
@@ -53,7 +53,22 @@ pub fn peek_next_db_version(db: *mut sqlite3, ext_data: *mut crsql_ExtData) -> R
         return Ok(unsafe { (*ext_data).pendingDbVersion });
     }
     crate::ext_data::refresh_connection_state_if_needed(db, ext_data)?;
-    Ok(unsafe { (*ext_data).dbVersion + 1 })
+    following(unsafe { (*ext_data).dbVersion })
+}
+
+/// The db_version local writes take after `current`. Peers refuse a db_version
+/// past MAX_MERGED_VERSION, so a write that would publish one is refused here,
+/// before it is written or the version guard is enlisted.
+fn following(current: i64) -> Result<i64, String> {
+    match current.checked_add(1) {
+        Some(next) if (1..=MAX_MERGED_VERSION).contains(&next) => Ok(next),
+        _ => Err(format!(
+            "crsql: this database's db_version is {current}, so its next change would fall \
+             outside 1 to {MAX_MERGED_VERSION}, the versions peers accept; \
+             crsql_repair_versions() repairs it unless this database's own changes already \
+             reach {MAX_MERGED_VERSION}"
+        )),
+    }
 }
 
 /**
@@ -69,7 +84,7 @@ pub fn next_db_version(db: *mut sqlite3, ext_data: *mut crsql_ExtData) -> Result
     }
     crate::ext_data::refresh_connection_state_if_needed(db, ext_data)?;
     unsafe {
-        let ret = (*ext_data).dbVersion + 1;
+        let ret = following((*ext_data).dbVersion)?;
         (*ext_data).pendingDbVersion = ret;
         if crsql_enlist_db_version(db, ext_data) != ResultCode::OK as c_int {
             // xSync must not persist a version when enlistment failed.
