@@ -440,3 +440,97 @@ def test_repair_covers_every_crr_table(tmp_path):
     c.commit()
     assert check(c) == 0
     close(c)
+
+
+@pytest.mark.parametrize("bad_cl,in_table,repaired_cl", [
+    (0, True, 1), (-2, True, 1), (0, False, 2), (-3, False, 2),
+], ids=["zero_live", "negative_even_live", "zero_deleted", "negative_odd_deleted"])
+def test_a_sentinel_below_one_is_repaired_to_what_the_table_holds(bad_cl, in_table, repaired_cl):
+    """Below 1 a cl's parity says nothing (0 reads as "no row"). Whether the row
+    is in the table decides: 1 (alive) if it is, 2 (deleted) if not. A peer that
+    syncs ends up with the same row."""
+    c = node()
+    peer_row(c)
+    if not in_table:
+        c.execute("DELETE FROM t WHERE id = 1")
+        c.commit()
+    c.execute("UPDATE t__crsql_clock SET col_version = ? WHERE col_name = '-1'", (bad_cl,))
+    c.commit()
+    assert repair(c) == 1
+    assert c.execute("SELECT col_version FROM t__crsql_clock WHERE col_name = '-1'").fetchone()[0] == repaired_cl
+    assert c.execute("SELECT DISTINCT cl FROM crsql_changes").fetchall() == [(repaired_cl,)]
+    p = node()
+    peer_row(p)
+    merge_all(p, c.execute("SELECT * FROM crsql_changes").fetchall())
+    assert p.execute("SELECT * FROM t").fetchall() == c.execute("SELECT * FROM t").fetchall()
+    close(c)
+    close(p)
+
+
+def reopened_with_own_entry(tmp_path, own, setup=()):
+    """A database whose own crsql_db_versions entry is `own`, reopened so the
+    connection reads it from disk."""
+    path = str(tmp_path / "db")
+    c = node(path)
+    c.execute("INSERT INTO t VALUES (1, 'a', 'b')")
+    c.commit()
+    for sql in setup:
+        c.execute(sql)
+    c.execute("UPDATE crsql_db_versions SET db_version = ? WHERE site_id = crsql_site_id()", (own,))
+    c.commit()
+    close(c)
+    c = connect(path)
+    c.isolation_level = None
+    return c
+
+
+@pytest.mark.parametrize("own", [MAX, -10, I64_MAX], ids=["at_ceiling", "negative", "i64_max"])
+def test_a_local_write_is_refused_when_its_db_version_would_be_out_of_range(tmp_path, own):
+    """A local write takes this database's db_version plus 1. Outside 1..=2^62
+    peers refuse every change it would publish, so the write is refused instead."""
+    c = reopened_with_own_entry(tmp_path, own)
+    with pytest.raises(sqlite3.Error, match="outside 1 to"):
+        c.execute("INSERT INTO t VALUES (2, 'c', 'd')")
+    assert not c.in_transaction
+    assert c.execute("SELECT count(*) FROM t__crsql_clock WHERE db_version != 1").fetchone()[0] == 0
+    assert c.execute("SELECT count(*) FROM t").fetchone()[0] == 1
+    close(c)
+
+
+def test_a_repair_with_no_version_left_says_so_and_leaves_no_transaction(tmp_path):
+    """This database's own changes already reach 2^62 and its entry is past it:
+    the repair has no version to re-publish under. It says why, and an
+    autocommit call leaves no transaction behind."""
+    c = reopened_with_own_entry(tmp_path, MAX + 5, setup=(
+        f"UPDATE t__crsql_clock SET db_version = {MAX} WHERE col_name = 'w'",
+        f"UPDATE t__crsql_clock SET col_version = {I64_MAX} WHERE col_name = 'v'",
+    ))
+    with pytest.raises(sqlite3.Error, match="outside 1 to"):
+        c.execute("SELECT crsql_repair_versions()").fetchone()
+    assert not c.in_transaction
+    assert check(c) == 2
+    close(c)
+
+
+@pytest.mark.parametrize("in_callers_tx", [False, True], ids=["autocommit", "callers_transaction"])
+def test_a_repair_that_fails_part_way_undoes_itself(tmp_path, in_callers_tx):
+    """A repair that fails after taking a db_version undoes all of it: an
+    autocommit call leaves no transaction open, a caller's transaction can still
+    commit, and the connection goes back to the version on disk."""
+    c = reopened_with_own_entry(tmp_path, MAX + 5, setup=(
+        f"UPDATE t__crsql_clock SET col_version = {I64_MAX} WHERE col_name = 'v'",
+        "CREATE TRIGGER refuse_repair BEFORE UPDATE ON t__crsql_clock BEGIN SELECT RAISE(ABORT, 'no'); END",
+    ))
+    if in_callers_tx:
+        c.execute("BEGIN")
+    with pytest.raises(sqlite3.Error):
+        c.execute("SELECT crsql_repair_versions()").fetchone()
+    assert c.in_transaction == in_callers_tx
+    # the own entry is still out of range on disk, so a local write is refused
+    with pytest.raises(sqlite3.Error, match="outside 1 to"):
+        c.execute("INSERT INTO t VALUES (2, 'c', 'd')")
+    if in_callers_tx:
+        c.execute("COMMIT")
+    assert not c.in_transaction
+    assert check(c) == 2
+    close(c)

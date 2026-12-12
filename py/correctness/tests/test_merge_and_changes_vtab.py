@@ -553,6 +553,7 @@ def test_merge_accepts_versions_as_whole_number_text(field, ok):
     merge(c, tuple(ch))
     c.commit()
     assert c.execute("SELECT v FROM t").fetchall() == [('x',)]
+    assert c.execute(f"SELECT {field} FROM t__crsql_clock WHERE col_name = 'v'").fetchone()[0] == int(ok)
     close(c)
 
 
@@ -568,4 +569,48 @@ def test_a_sentinel_change_takes_its_cl_as_its_col_version(col_version, cl, aliv
     assert c.execute("SELECT col_version FROM t__crsql_clock WHERE col_name = '-1'").fetchone()[0] == cl
     assert c.execute("SELECT count(*) FROM t").fetchone()[0] == (1 if alive else 0)
     assert c.execute("SELECT DISTINCT cl FROM crsql_changes").fetchall() == [(cl,)]
+    close(c)
+
+
+SITE_HIGH = bytes.fromhex("000000000000000000000000000000ff")
+
+
+def alive_then(c):
+    """A row SITE_1 wrote at cl 1, as crsql_changes sends it."""
+    merge(c, ('t', PK_1, '-1', None, 1, 3, SITE_1, 1, 0, '0'))
+    merge(c, ('t', PK_1, 'v', 'x', 1, 3, SITE_1, 1, 1, '0'))
+    c.commit()
+
+
+@pytest.mark.parametrize("col_version", [0, 1, 3, 8])
+def test_a_delete_naming_a_column_is_stored_as_the_sentinel_at_its_cl(col_version):
+    """crsql_changes sends a delete as the '-1' sentinel, but a delete (even cl)
+    names no column whatever its cid says. It is stored as the sentinel at its cl,
+    so its col_version can't plant cl 0, or an odd cl that an older insert
+    re-sent by a resync would bring back to life."""
+    c = range_node()
+    alive_then(c)
+    merge(c, ('t', PK_1, 'v', None, col_version, 4, SITE_1, 2, 0, '0'))
+    c.commit()
+    assert c.execute("SELECT col_name, col_version FROM t__crsql_clock").fetchall() == [('-1', 2)]
+    merge(c, ('t', PK_1, 'v', 'x', 1, 3, SITE_1, 1, 1, '0'))
+    c.commit()
+    assert c.execute("SELECT count(*) FROM t").fetchone()[0] == 0
+    assert c.execute("SELECT cid, cl FROM crsql_changes").fetchall() == [('-1', 2)]
+    close(c)
+
+
+def test_an_equal_cl_delete_naming_a_column_merges_like_the_sentinel():
+    """With merge-equal-values on, a delete at the cl the row already has is a tie
+    the higher site wins. Naming a column instead of '-1' changes nothing: the
+    sentinel takes the winner's clock, and no clock row appears for the column."""
+    c = range_node()
+    c.execute("SELECT crsql_config_set('merge-equal-values', 1)")
+    alive_then(c)
+    merge(c, ('t', PK_1, '-1', None, 2, 4, SITE_1, 2, 0, '0'))
+    c.commit()
+    merge(c, ('t', PK_1, 'v', None, 2, 9, SITE_HIGH, 2, 0, '0'))
+    c.commit()
+    assert c.execute("SELECT col_name, col_version, db_version FROM t__crsql_clock").fetchall() == [('-1', 2, 9)]
+    assert c.execute("SELECT site_id FROM crsql_changes").fetchall() == [(SITE_HIGH,)]
     close(c)
