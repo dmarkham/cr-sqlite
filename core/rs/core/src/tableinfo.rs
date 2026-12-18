@@ -118,27 +118,28 @@ impl TableInfo {
         db: *mut sqlite3,
         pks: &Vec<ColumnValue>,
     ) -> Result<sqlite::int64, ResultCode> {
+        match self.get_key(db, pks)? {
+            Some(key) => Ok(key),
+            None => self.create_key(db, pks),
+        }
+    }
+
+    /// The key of an existing row's pks, without creating one.
+    pub fn get_key(
+        &self,
+        db: *mut sqlite3,
+        pks: &Vec<ColumnValue>,
+    ) -> Result<Option<sqlite::int64>, ResultCode> {
         let stmt_ref = self.get_select_key_stmt(db)?;
         let stmt = stmt_ref.as_ref().ok_or(ResultCode::ERROR)?;
         bind_package_to_stmt(stmt.stmt, pks, 0)?;
-        match stmt.step() {
-            Ok(ResultCode::DONE) => {
-                // create it
-                reset_cached_stmt(stmt.stmt)?;
-                let ret = self.create_key(db, pks)?;
-                return Ok(ret);
-            }
-            Ok(ResultCode::ROW) => {
-                // return it
-                let ret = stmt.column_int64(0);
-                reset_cached_stmt(stmt.stmt)?;
-                return Ok(ret);
-            }
-            Ok(rc) | Err(rc) => {
-                reset_cached_stmt(stmt.stmt)?;
-                return Err(rc);
-            }
-        }
+        let ret = match stmt.step() {
+            Ok(ResultCode::DONE) => Ok(None),
+            Ok(ResultCode::ROW) => Ok(Some(stmt.column_int64(0))),
+            Ok(rc) | Err(rc) => Err(rc),
+        };
+        reset_cached_stmt(stmt.stmt)?;
+        ret
     }
 
     pub fn get_or_create_key_via_raw_values(
@@ -518,12 +519,13 @@ impl TableInfo {
                 key = ?,
                 db_version = ?,
                 seq = ?,
-                col_version = col_version + 1,
+                col_version = min(col_version + 1, {max}),
                 site_id = 0,
                 ts = ?
             WHERE
                 key = ? AND col_name = ?",
                 table_name = crate::util::escape_ident(&self.tbl_name),
+                max = crate::consts::MAX_MERGED_VERSION,
             );
             let ret = db.prepare_v3(&sql, sqlite::PREPARE_PERSISTENT)?;
             *self.move_non_pk_col_stmt.try_borrow_mut()? = Some(ret);
@@ -634,13 +636,14 @@ impl TableInfo {
             let sql = format!(
                 "UPDATE \"{table_name}__crsql_clock\"
                 SET
-                    col_version = col_version + 1,
+                    col_version = min(col_version + 1, {max}),
                     db_version = ?,
                     seq = ?,
                     site_id = 0,
                     ts = ?
                 WHERE key = ? AND col_name = ?;",
                 table_name = crate::util::escape_ident(&self.tbl_name),
+                max = crate::consts::MAX_MERGED_VERSION,
             );
             let ret = db.prepare_v3(&sql, sqlite::PREPARE_PERSISTENT)?;
             *self.update_clock_stmt.try_borrow_mut()? = Some(ret);

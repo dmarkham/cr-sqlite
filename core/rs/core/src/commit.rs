@@ -49,13 +49,20 @@ pub unsafe fn commit_or_rollback_reset(ext_data: *mut crsql_ExtData) {
     (*ext_data).timestamp = 0;
     (*ext_data).updatedTableInfosThisTx = 0;
 
+    clear_merge_caches(ext_data);
+}
+
+/// Drops what merges cache for the rest of a transaction: each table's causal
+/// lengths, the db_version last recorded per site, and the site ordinals.
+/// Called at commit and rollback, on ROLLBACK TO, and after
+/// crsql_repair_versions rewrites the values they cache.
+pub unsafe fn clear_merge_caches(ext_data: *mut crsql_ExtData) {
     let mut ordinals: mem::ManuallyDrop<Box<BTreeMap<Vec<u8>, i64>>> = mem::ManuallyDrop::new(
         Box::from_raw((*ext_data).ordinalMap as *mut BTreeMap<Vec<u8>, i64>),
     );
 
-    let mut table_infos = unsafe {
-        mem::ManuallyDrop::new(Box::from_raw((*ext_data).tableInfos as *mut Vec<TableInfo>))
-    };
+    let mut table_infos =
+        mem::ManuallyDrop::new(Box::from_raw((*ext_data).tableInfos as *mut Vec<TableInfo>));
 
     let mut last_db_versions: mem::ManuallyDrop<Box<BTreeMap<Vec<u8>, i64>>> =
         mem::ManuallyDrop::new(Box::from_raw(

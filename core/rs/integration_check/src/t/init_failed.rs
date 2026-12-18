@@ -75,6 +75,8 @@ fn refuse_after_init_failed(db: *mut sqlite::sqlite3) -> Result<(), String> {
         "SELECT crsql_cache_pk_cl('items', 1);",
         "SELECT crsql_cache_db_version(x'00');",
         "SELECT crsql_set_db_version(1);",
+        "SELECT crsql_check_versions();",
+        "SELECT crsql_repair_versions();",
         "SELECT crsql_get_ts();",
         "SELECT crsql_commit_alter('items');",
         "SELECT crsql_after_update('items');",

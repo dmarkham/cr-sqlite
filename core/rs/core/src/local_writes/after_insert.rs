@@ -106,5 +106,5 @@ fn update_create_record(
     };
     super::reset_cached_stmt(update_create_record_stmt.stmt)
         .map_err(|_e| "failed to reset cached stmt")?;
-    result
+    result.and_then(|cl| cl.map(super::cl_within_ceiling).transpose())
 }

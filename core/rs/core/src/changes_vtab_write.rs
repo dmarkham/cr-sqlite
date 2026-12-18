@@ -17,6 +17,79 @@ use crate::pack_columns::{unpack_columns, ColumnValue};
 use crate::stmt_cache::reset_cached_stmt;
 use crate::tableinfo::{crsql_ensure_table_infos_are_up_to_date, TableInfo};
 use crate::util::slab_rowid;
+use alloc::string::String;
+
+use crate::consts::MAX_MERGED_VERSION;
+
+/// Reads a merged col_version, db_version, cl or seq: a whole number from `min`
+/// (0, or 1 for cl, where 0 means "no row") to MAX_MERGED_VERSION. A REAL
+/// holding a whole number counts as that integer, since some drivers bind
+/// numbers past 2^31 as doubles, and so does text that is exactly a whole
+/// number. Anything else (other text, NULL, a blob, a fraction, a negative or
+/// a larger number) is refused with a message naming the field and what
+/// arrived.
+pub fn merged_version(v: *mut sqlite::value, name: &str, min: i64) -> Result<i64, String> {
+    let (n, got) = match v.value_type() {
+        sqlite::ColumnType::Integer => {
+            let n = v.int64();
+            (Some(n), format!("{}", n))
+        }
+        sqlite::ColumnType::Float => {
+            let f = v.double();
+            // Range first, so the cast cannot saturate; NaN fails both tests.
+            let whole = f >= min as f64 && f <= MAX_MERGED_VERSION as f64 && (f as i64) as f64 == f;
+            (if whole { Some(f as i64) } else { None }, format!("{}", f))
+        }
+        sqlite::ColumnType::Text => {
+            // Some transports carry 64-bit integers as strings (JSON for
+            // JavaScript): text that is exactly a whole number counts.
+            let t = v.text();
+            let digits = !t.is_empty() && t.len() <= 19 && t.bytes().all(|b| b.is_ascii_digit());
+            (if digits { t.parse::<i64>().ok() } else { None }, String::from("text"))
+        }
+        sqlite::ColumnType::Blob => (None, String::from("a blob")),
+        sqlite::ColumnType::Null => (None, String::from("NULL")),
+    };
+    match n {
+        Some(n) if (min..=MAX_MERGED_VERSION).contains(&n) => Ok(n),
+        _ => Err(format!(
+            "{} must be a whole number from {} to {}, got {}",
+            name, min, MAX_MERGED_VERSION, got
+        )),
+    }
+}
+
+/// The merged change's col_version, db_version, cl and seq.
+fn merged_versions(args: &[*mut sqlite::value]) -> Result<(i64, i64, i64, i64), String> {
+    Ok((
+        merged_version(args[2 + CrsqlChangesColumn::ColVrsn as usize], "col_version", 0)?,
+        merged_version(args[2 + CrsqlChangesColumn::DbVrsn as usize], "db_version", 0)?,
+        merged_version(args[2 + CrsqlChangesColumn::Cl as usize], "cl", 1)?,
+        merged_version(args[2 + CrsqlChangesColumn::Seq as usize], "seq", 0)?,
+    ))
+}
+
+/// Refuses the merged change with `crsql_changes: <msg>`.
+unsafe fn refuse(errmsg: *mut *mut c_char, msg: String) -> Result<ResultCode, ResultCode> {
+    if let Ok(err) = CString::new(format!("crsql_changes: {}", msg)) {
+        *errmsg = err.into_raw();
+    }
+    Err(ResultCode::ERROR)
+}
+
+/// Reads a merged site_id: a non-empty blob of at most SITE_ID_LEN bytes.
+pub fn merged_site_id(v: &*mut sqlite::value) -> Result<&[u8], String> {
+    if v.value_type() != sqlite::ColumnType::Blob
+        || v.bytes() == 0
+        || v.bytes() > crate::consts::SITE_ID_LEN
+    {
+        return Err(format!(
+            "site_id must be a non-empty blob of at most {} bytes",
+            crate::consts::SITE_ID_LEN
+        ));
+    }
+    Ok(v.blob())
+}
 
 /**
  * did_cid_win does not take into account the causal length.
@@ -458,29 +531,35 @@ unsafe fn merge_insert(
 
     let insert_col = insert_col.text();
     let insert_val = args[2 + CrsqlChangesColumn::Cval as usize];
-    let insert_col_vrsn = args[2 + CrsqlChangesColumn::ColVrsn as usize].int64();
-    let insert_db_vrsn = args[2 + CrsqlChangesColumn::DbVrsn as usize].int64();
-    let insert_site_id = args[2 + CrsqlChangesColumn::SiteId as usize];
-    let insert_cl = args[2 + CrsqlChangesColumn::Cl as usize].int64();
-    let insert_seq = args[2 + CrsqlChangesColumn::Seq as usize].int64();
+    let (insert_col_vrsn, insert_db_vrsn, insert_cl, insert_seq) = match merged_versions(args) {
+        Ok(v) => v,
+        Err(m) => return refuse(errmsg, m),
+    };
+    // A delete (even cl) names no column: crsql_changes sends it as the
+    // sentinel, whatever cid another sender puts on it. A sentinel's
+    // col_version is the row's cl in everything crsql_changes sends, and the
+    // merge stores it as the sentinel's clock value. Take the cl, so a
+    // mismatched change can't plant cl 0 ("no row") or flip a row between
+    // alive and deleted.
+    let insert_col = if insert_cl % 2 == 0 {
+        crate::c::DELETE_SENTINEL
+    } else {
+        insert_col
+    };
+    let insert_col_vrsn = if insert_col == crate::c::INSERT_SENTINEL {
+        insert_cl
+    } else {
+        insert_col_vrsn
+    };
     let insert_ts = args[2 + CrsqlChangesColumn::Ts as usize].text();
-
-    if insert_site_id.bytes() > crate::consts::SITE_ID_LEN {
-        let err = CString::new("crsql - site id exceeded max length")?;
-        *errmsg = err.into_raw();
-        return Err(ResultCode::ERROR);
-    }
 
     // Every merged change must say where it came from: its db_version is recorded for
     // that site, and a change with no site would be attributed to us at a db_version
     // our own clock never reached.
-    if insert_site_id.bytes() == 0 {
-        let err = CString::new("crsql_changes: site_id must be a non-empty blob")?;
-        *errmsg = err.into_raw();
-        return Err(ResultCode::ERROR);
-    }
-
-    let insert_site_id = insert_site_id.blob();
+    let insert_site_id = match merged_site_id(&args[2 + CrsqlChangesColumn::SiteId as usize]) {
+        Ok(s) => s,
+        Err(m) => return refuse(errmsg, m),
+    };
 
     let mut tbl_infos = mem::ManuallyDrop::new(Box::from_raw(
         (*(*tab).pExtData).tableInfos as *mut Vec<TableInfo>,
@@ -501,6 +580,7 @@ unsafe fn merge_insert(
     let tbl_info_index = tbl_info_index.unwrap();
 
     let tbl_info = &mut tbl_infos[tbl_info_index];
+
     let unpacked_pks = match unpack_columns(insert_pks.blob()) {
         Ok(pks) if pks.len() == tbl_info.pks.len() => pks,
         _ => {
@@ -512,6 +592,27 @@ unsafe fn merge_insert(
             return Err(ResultCode::ERROR);
         }
     };
+
+    // A change that sets a column must name one the table has, exactly as
+    // crsql_changes emits it (a peer on a newer schema sends columns this
+    // replica lacks). Deletes (even cl) and sentinels name no column. A change
+    // older than the row (lower cl) loses before its column matters, so it is
+    // let through to be ignored below, as before: a resync may re-send changes
+    // for a column this replica has since dropped. Otherwise it is refused
+    // before get_or_create_key, which would write a key for a new row.
+    let sets_a_column = insert_cl % 2 == 1 && insert_col != crate::c::INSERT_SENTINEL;
+    if sets_a_column && !tbl_info.non_pks.iter().any(|c| c.name == insert_col) {
+        let older_than_the_row = match tbl_info.get_key(db, &unpacked_pks)? {
+            Some(key) => insert_cl < get_local_cl(db, tbl_info, key)?,
+            None => false,
+        };
+        if !older_than_the_row {
+            return refuse(
+                errmsg,
+                format!("table {} has no column {}", insert_tbl, insert_col),
+            );
+        }
+    }
 
     // Get or create key as the first thing we do.
     // We'll need the key for all later operations.
