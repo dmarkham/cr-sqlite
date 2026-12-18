@@ -8,7 +8,10 @@ use sqlite::ResultCode;
 
 use sqlite_nostd as sqlite;
 
-fn crsql_changes_query_for_table(table_info: &TableInfo) -> Result<String, ResultCode> {
+fn crsql_changes_query_for_table(
+    table_info: &TableInfo,
+    per_site: bool,
+) -> Result<String, ResultCode> {
     if table_info.pks.is_empty() {
         // no primary keys? We can't get changes for a table w/o primary keys...
         // this should be an impossible case.
@@ -39,7 +42,16 @@ fn crsql_changes_query_for_table(table_info: &TableInfo) -> Result<String, Resul
       JOIN \"{table_name_ident}__crsql_pks\" AS pk_tbl ON t1.key = pk_tbl.__crsql_key
       LEFT JOIN crsql_site_id AS site_tbl ON t1.site_id = site_tbl.ordinal
       LEFT JOIN \"{table_name_ident}__crsql_clock\" AS t2 ON
-      t1.key = t2.key AND t2.col_name = '{sentinel}'",
+      t1.key = t2.key AND t2.col_name = '{sentinel}'{per_site}",
+        per_site = if per_site {
+            // Every clock row's site_id is an ordinal crsql_site_id holds
+            // (0 for this database). Naming them all lets SQLite search the
+            // (site_id, db_version) index per site with the db_version
+            // constraint pushed down from the outer query.
+            "\n      WHERE t1.site_id IN (SELECT ordinal FROM crsql_site_id)"
+        } else {
+            ""
+        },
         table_name_val = crate::util::escape_ident_as_value(&table_info.tbl_name),
         pk_list = pk_list,
         table_name_ident = crate::util::escape_ident(&table_info.tbl_name),
@@ -50,11 +62,12 @@ fn crsql_changes_query_for_table(table_info: &TableInfo) -> Result<String, Resul
 pub fn changes_union_query(
     table_infos: &Vec<TableInfo>,
     idx_str: &str,
+    per_site: bool,
 ) -> Result<String, ResultCode> {
     let mut sub_queries = vec![];
 
     for table_info in table_infos {
-        let query_part = crsql_changes_query_for_table(table_info)?;
+        let query_part = crsql_changes_query_for_table(table_info, per_site)?;
         sub_queries.push(query_part);
     }
 

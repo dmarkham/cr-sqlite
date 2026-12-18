@@ -195,6 +195,7 @@ fn drop_tables(local_db: *mut sqlite3, tables: Vec<String>) -> Result<ResultCode
         if is_a_crr {
             // the crr triggers went with the table, the clock and pk lookaside tables did not
             crate::remove_crr_clock_table_if_exists(local_db, &table)?;
+            crate::repaired::forget_table(local_db, &table)?;
         }
     }
 

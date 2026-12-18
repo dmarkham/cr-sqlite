@@ -47,6 +47,7 @@ fn after_delete(
     let key = tbl_info
         .get_or_create_key_via_raw_values(db, pks_old)
         .map_err(|_| "failed getting or creating lookaside key")?;
+    crate::repaired::refuse_if_marked(db, tbl_info, pks_old, &[])?;
 
     mark_locally_deleted(db, tbl_info, key, db_version, seq, &ts)?;
 

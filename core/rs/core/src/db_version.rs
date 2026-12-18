@@ -65,8 +65,8 @@ fn following(current: i64) -> Result<i64, String> {
         _ => Err(format!(
             "crsql: this database's db_version is {current}, so its next change would fall \
              outside 1 to {MAX_MERGED_VERSION}, the versions peers accept; \
-             crsql_repair_versions() repairs it unless this database's own changes already \
-             reach {MAX_MERGED_VERSION}"
+             crsql_repair_versions() repairs an out-of-range db_version, and crsql_resite() \
+             renumbers this database's versions from 1 under a new site_id"
         )),
     }
 }

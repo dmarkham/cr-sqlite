@@ -244,6 +244,77 @@ fn did_site_id_win(
     }
 }
 
+fn copy_message(why: String) -> String {
+    format!(
+        "{}: another database shares this site_id, a copy of this one or a restored \
+         backup. Run crsql_resite() on the copy, and on this database too if both wrote \
+         since the copy was made",
+        why
+    )
+}
+
+/// A change from this database's own site_id at a db_version it has reached
+/// is normally its own change coming back from a peer. It can't be when it
+/// says the row is alive (odd cl) and this database has no key for the row:
+/// this database never had the row, so it never wrote it, and another
+/// database wrote under this site_id (a copy of this one, or this one is the
+/// copy). A delete is let through, as a reaper may have removed the key of a
+/// long-deleted row. A table made a crr again keeps its keys (see
+/// set_aside.rs). A row whose state a repair forgot can lose its key when the
+/// keys are rebuilt; while the repair's mark on it stands, the pull that
+/// brings it back is let through (see repaired.rs).
+///
+/// The cell's clock row is not compared: honest merges change this
+/// database's own clock rows (an older echo that wins a col_version-0 tie
+/// puts its db_version back, commit_alter backfills with new seqs, a peer
+/// makes a sentinel from a column change), so a copy that only changed rows
+/// both databases had, at the same db_versions, is not told from an echo.
+fn echo_contradicts(
+    db: *mut sqlite3,
+    tbl_info: &TableInfo,
+    unpacked_pks: &Vec<ColumnValue>,
+    packed_pks: &[u8],
+    insert_db_vrsn: i64,
+    insert_cl: i64,
+) -> Result<Option<String>, ResultCode> {
+    if insert_cl % 2 == 0
+        || tbl_info.get_key(db, unpacked_pks)?.is_some()
+        || crate::repaired::row_marked(db, tbl_info, packed_pks)?
+    {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "this change comes from this database's own site_id at db_version {}, for a row \
+         this database has no record of: another database shares this site_id, a copy of \
+         this one or a restored backup. Run crsql_resite() on this database, and on the \
+         copy if there is one",
+        insert_db_vrsn
+    )))
+}
+
+/// Whether `insert_site_id` is above the site_id of the row's stored
+/// sentinel. A row with no stored sentinel (cl 1, kept only by its columns)
+/// has nothing to relabel: false.
+fn sentinel_site_id_won(
+    db: *mut sqlite3,
+    tbl_info: &TableInfo,
+    key: sqlite::int64,
+    insert_site_id: &[u8],
+) -> Result<bool, ResultCode> {
+    let stmt_ref = tbl_info.get_col_site_id_stmt(db)?;
+    let stmt = stmt_ref.as_ref().ok_or(ResultCode::ERROR)?;
+    let won = stmt
+        .bind_int64(1, key)
+        .and_then(|_| stmt.bind_text(2, crate::c::INSERT_SENTINEL, sqlite::Destructor::STATIC))
+        .and_then(|_| stmt.step())
+        .and_then(|rc| match rc {
+            ResultCode::ROW => Ok(insert_site_id > stmt.column_blob(0)?),
+            _ => Ok(false),
+        });
+    reset_cached_stmt(stmt.stmt)?;
+    won
+}
+
 fn set_winner_clock(
     db: *mut sqlite3,
     ext_data: *mut crsql_ExtData,
@@ -561,6 +632,26 @@ unsafe fn merge_insert(
         Err(m) => return refuse(errmsg, m),
     };
 
+    // Peers send this database's own changes back at db_versions it has
+    // reached. One past them was written by another database under this
+    // site_id: a copy of this one, or this one is the copy.
+    let own_site_id = core::slice::from_raw_parts(
+        (*(*tab).pExtData).siteId,
+        crate::consts::SITE_ID_LEN as usize,
+    );
+    let from_own_site = insert_site_id == own_site_id;
+    if from_own_site && insert_db_vrsn > (*(*tab).pExtData).dbVersion {
+        return refuse(
+            errmsg,
+            copy_message(format!(
+                "this change comes from this database's own site_id at db_version {}, past \
+                 this database's {}",
+                insert_db_vrsn,
+                (*(*tab).pExtData).dbVersion
+            )),
+        );
+    }
+
     let mut tbl_infos = mem::ManuallyDrop::new(Box::from_raw(
         (*(*tab).pExtData).tableInfos as *mut Vec<TableInfo>,
     ));
@@ -611,6 +702,16 @@ unsafe fn merge_insert(
                 errmsg,
                 format!("table {} has no column {}", insert_tbl, insert_col),
             );
+        }
+    }
+
+    // An own change at a db_version this database has reached is an echo,
+    // unless it is for a live row this database never had (see echo_contradicts).
+    if from_own_site {
+        if let Some(why) =
+            echo_contradicts(db, tbl_info, &unpacked_pks, insert_pks.blob(), insert_db_vrsn, insert_cl)?
+        {
+            return refuse(errmsg, why);
         }
     }
 
@@ -701,9 +802,29 @@ unsafe fn merge_insert(
             ) == 0
          */
         if is_sentinel_only {
-            // If it is a sentinel but the local_cl already matches, nothing to do
-            // as the local sentinel already has the same data!
+            // If it is a sentinel but the local_cl already matches, the row is
+            // already in the state it describes.
             if insert_cl == local_cl {
+                // A tie: the same insert or delete made on two replicas. With
+                // merge-equal-values the higher site_id's clock wins, as it
+                // does for a column, so every replica labels the row the same
+                // way and a pull of either site through a relay carries it.
+                if unsafe { (*(*tab).pExtData).mergeEqualValues == 1 }
+                    && sentinel_site_id_won(db, &tbl_info, key, insert_site_id)?
+                {
+                    set_winner_clock(
+                        db,
+                        (*tab).pExtData,
+                        &tbl_info,
+                        key,
+                        insert_col,
+                        insert_col_vrsn,
+                        insert_db_vrsn,
+                        insert_site_id,
+                        insert_seq,
+                        insert_ts,
+                    )?;
+                }
                 return Ok(ResultCode::OK);
             }
             let inner_rowid = merge_sentinel_only_insert(

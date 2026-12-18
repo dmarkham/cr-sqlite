@@ -77,6 +77,19 @@ fn after_update(
     let new_key = tbl_info
         .get_or_create_key_via_raw_values(db, pks_new)
         .map_err(|_| "failed getting or creating lookaside key")?;
+    {
+        let mut changed_cols: alloc::vec::Vec<&str> = alloc::vec::Vec::new();
+        for ((new, old), col_info) in non_pks_new
+            .iter()
+            .zip(non_pks_old.iter())
+            .zip(tbl_info.non_pks.iter())
+        {
+            if crsql_compare_sqlite_values(*new, *old) != 0 {
+                changed_cols.push(&col_info.name);
+            }
+        }
+        crate::repaired::refuse_if_marked(db, tbl_info, pks_new, &changed_cols)?;
+    }
 
     let mut changed = false;
     // Changing a primary key column to a new value is the same thing as deleting the row
@@ -86,6 +99,7 @@ fn after_update(
             let old_key = tbl_info
                 .get_or_create_key_via_raw_values(db, pks_old)
                 .map_err(|_| "failed getting or creating lookaside key")?;
+            crate::repaired::refuse_if_marked(db, tbl_info, pks_old, &[])?;
             let next_seq = super::bump_seq(ext_data);
             changed = true;
             // Record the delete of the row identified by the old primary keys
@@ -177,7 +191,7 @@ fn after_update__move_non_pk_col(
         .and_then(|_| move_non_pk_col_stmt.bind_int64(5, old_key))
         .and_then(|_| move_non_pk_col_stmt.bind_text(6, col_name, sqlite::Destructor::STATIC))
         .or_else(|_| Err("failed binding to move_non_pk_col_stmt"))?;
-    super::step_trigger_stmt(move_non_pk_col_stmt)
+    super::step_trigger_stmt_reporting(db, move_non_pk_col_stmt)
 }
 
 #[cfg(test)]
