@@ -46,6 +46,7 @@ fn after_insert(
     let (create_record_existed, key_new) = tbl_info
         .get_or_create_key_for_insert(db, pks_new)
         .map_err(|_| "failed getting or creating lookaside key")?;
+    crate::repaired::refuse_if_marked(db, tbl_info, pks_new, &[])?;
 
     if tbl_info.non_pks.is_empty() {
         let seq = bump_seq(ext_data);

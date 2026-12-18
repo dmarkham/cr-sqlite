@@ -6,7 +6,7 @@ use core::slice;
 use sqlite::{sqlite3, Connection, Destructor, ResultCode};
 use sqlite_nostd as sqlite;
 
-fn uuid() -> [u8; 16] {
+pub(crate) fn uuid() -> [u8; 16] {
     let mut blob: [u8; 16] = [0; 16];
     sqlite::randomness(&mut blob);
     blob[6] = (blob[6] & 0x0f) + 0x40;

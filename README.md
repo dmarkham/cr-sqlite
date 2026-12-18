@@ -23,6 +23,8 @@ Unlike upstream cr-sqlite, which provides some built-in peer tracking via `crsql
 - `__corro_seq_bookkeeping` — tracks which seq ranges have been received within each db_version
 - `__corro_buffered_changes` — buffers partial transactions (individual changes from a db_version whose seqs haven't all arrived yet) until the full transaction can be applied
 
+A project without bookkeeping of its own can use `crsql_received` and `crsql_received_through` instead, which track the ranges of each site's history applied with no gaps (see [Syncing Safely](#syncing-safely)).
+
 New SQL functions:
 
 - **`crsql_peek_next_db_version()`** — Returns the next db_version without incrementing it. Used to inspect what the next version will be before writes happen.
@@ -108,6 +110,9 @@ Local writes (insert/update/delete triggers) have been significantly reworked:
 | `crsql_set_db_version(site_id, db_version)` | Set the db_version for a specific site |
 | `crsql_set_debug(enabled)` | Enable/disable debug logging |
 | `crsql_version()` | Return the cr-sqlite version integer (re-enabled; was commented out upstream) |
+| `crsql_check_versions()`, `crsql_repair_versions()`, `crsql_release_repaired()` | Find and repair versions merges would refuse or that only a hostile peer produces, and let local writes reach what the repair demoted once the pulls after it are done ([Repairing a Database](#repairing-a-database)) |
+| `crsql_received(site_id, after, through)`, `crsql_received_through(site_id)` | Track each site's changes received with no gaps ([Syncing Safely](#syncing-safely)) |
+| `crsql_resite()` | Give a copied or restored database a new site ID ([Copies of a Database](#copies-of-a-database)) |
 
 ### Other Changes
 
@@ -237,7 +242,7 @@ cargo run -- ../core/dist/crsqlite
 | Function | Description |
 |---|---|
 | `crsql_as_crr('table')` | Upgrade a table to a conflict-free replicated relation |
-| `crsql_as_table('table')` | Alias for `crsql_as_crr` |
+| `crsql_as_table('table')` | Stop tracking a table as a CRR. Its clock rows are set aside, and a later `crsql_as_crr` puts them back: deleted rows stay deleted and columns keep their versions. Rows and values changed in between become this database's own changes |
 | `crsql_site_id()` | Return this database's 16-byte site ID |
 | `crsql_db_version()` | Return the current db_version |
 | `crsql_next_db_version()` | Return and persist the next db_version |
@@ -250,8 +255,12 @@ cargo run -- ../core/dist/crsqlite
 | `crsql_version()` | Return the cr-sqlite version integer |
 | `crsql_config_set(name, value)` | Set a configuration option |
 | `crsql_set_debug(enabled)` | Enable/disable debug logging |
-| `crsql_check_versions()` | Count clock and `crsql_db_versions` rows holding a version merges would refuse |
-| `crsql_repair_versions()` | Bring those versions back into range; returns the number of rows repaired |
+| `crsql_check_versions()` | Count clock and `crsql_db_versions` rows holding a version merges would refuse, or one above any real history |
+| `crsql_repair_versions()` | Repair those versions; returns the number of rows repaired (see [Repairing a Database](#repairing-a-database)) |
+| `crsql_release_repaired()` | Let local writes reach the columns and rows `crsql_repair_versions()` demoted, after the pulls that follow it; returns how many it released (see [Repairing a Database](#repairing-a-database)) |
+| `crsql_received(site_id, after, through)` | Record, in the transaction that applied them, that every change `site_id` wrote with a `db_version` in (after, through] is applied; returns the new `crsql_received_through` (see [Syncing Safely](#syncing-safely)) |
+| `crsql_received_through(site_id)` | How far this database has received `site_id`'s changes with no gaps; its own `db_version` for its own site |
+| `crsql_resite()` | Give this database a new site ID and re-publish what it wrote under it; returns the new ID (see [Copies of a Database](#copies-of-a-database)) |
 
 ### What a Merge Accepts
 
@@ -259,15 +268,19 @@ An `INSERT INTO crsql_changes` is refused, and writes nothing, unless:
 
 - `col_version`, `db_version` and `seq` are whole numbers from 0 to 2^62, and `cl` from 1 to 2^62 (0 means "no row"). A REAL holding a whole number counts, since some drivers bind large numbers as doubles, and so does text that is exactly a whole number, since some transports send 64-bit integers as strings. A delete (even `cl`) names no column: whatever its `cid`, it is stored as the sentinel (`cid` `-1`), and a sentinel change is stored at its `cl`, whatever its `col_version` says. Without a ceiling, a merged value at the top of the i64 range overflowed on the next local write and made that column impossible to update, or that row impossible to delete, on every replica it reached.
 - `site_id` is a non-empty blob of at most 16 bytes.
+- a change from this database's own `site_id` could be one it wrote. Peers send its own changes back, which is harmless. One at a `db_version` past its own, or one for a live row it has no record of, was written by another database under the same `site_id`, and is refused with an error that says so (see [Copies of a Database](#copies-of-a-database)).
 - a change that sets a column (odd `cl`, `cid` not `-1`) names a column the table has, exactly as `crsql_changes` emits it. A change whose `cl` is below the row's still loses quietly, as any older change does. Otherwise it is refused with `crsql_changes: table t has no column d`, as it was refused before (with `SQL logic error`). From a peer on a newer schema, keep it and apply it after this replica upgrades; for a column this replica has dropped, skip it.
 
 `crsql_set_db_version` applies the same rules to its `site_id` and `db_version`.
 
-Local writes never go past the ceiling, so peers never refuse what a replica sends: a `col_version` at 2^62 stays there (a tie at 2^62 is settled by value, the same way everywhere), a write that would push a `cl` past it (re-inserting a row a peer deleted at cl 2^62) is refused with a message, and so is any local write once this database's own `db_version` has reached 2^62 or is out of range. `crsql_repair_versions()` repairs an out-of-range `db_version`; once this database's own changes reach 2^62 it has no version left to write under.
+Local writes never go past the ceiling, so peers never refuse what a replica sends. Each of these is refused with a message that names the way out:
+
+- an edit of a column whose `col_version` is at 2^62 (held there, it would tie with the value a peer put there and could lose to it), and a write that would push a `cl` past it (re-inserting a row a peer deleted at cl 2^62). Only a hostile or corrupt peer puts a value there; `crsql_repair_versions()` brings the column or row back;
+- any local write once this database's own `db_version` is out of range (`crsql_repair_versions()`), or has reached 2^62 (`crsql_resite()` renumbers its versions from 1 under a new site ID).
 
 ### Repairing a Database
 
-A database that merged out-of-range versions before merges refused them still holds them, and peers refuse its changes for those rows, with an error naming the field and the value. Run, on that database (and on every replica that may hold the same values):
+A database that merged out-of-range versions before merges refused them still holds them, and peers refuse its changes for those rows, with an error naming the field and the value. A `col_version` or `cl` above 2^61 is in range, but no real history comes near it: only a hostile or corrupt change puts it there, it beats every honest value, and at 2^62 it freezes the column or row (see above). The check counts both. Run, on that database (and on every replica that may hold the same values):
 
 ```sql
 SELECT crsql_check_versions();   -- how many rows are affected; changes nothing
@@ -276,14 +289,101 @@ SELECT crsql_repair_versions();  -- repairs them in one savepoint; returns the s
 
 The repair is deterministic, so replicas holding the same bad values repair them to the same values and still converge:
 
-- a `col_version` above the range becomes 2^62; a negative one becomes 0;
-- `cl` above the range keeps its parity (odd alive, even deleted) and becomes 2^62-1 or 2^62; below 1 its parity says nothing (0 reads as "no row"), so it becomes 1 if the row is in the table and 2 if not;
+- a `col_version` above 2^61, or negative, becomes 0, so any honest value for that column wins against it;
+- a `cl` above 2^61 that says the row is alive (odd) becomes 1, which any honest state of the row ties or beats;
+- a `cl` above 2^61 that says the row is deleted (even) cannot go low enough: cl 2 would still beat an honest live row at cl 1. The repair removes the row's sentinel instead, forgetting the row's state. The row is already gone from the table, its column clocks went with the delete, and the next pulls bring its honest state back;
+- a `cl` below 1 says nothing by its parity (0 reads as "no row"), so it becomes 1 if the row is in the table and 2 if not;
 - an out-of-range `crsql_db_versions` entry is set to the highest in-range `db_version` that site's remaining clock rows hold; this database's own entry to at least 2^61, so what it re-publishes comes after anything peers have pulled from it;
-- every repaired row is re-published as this database's own change at a new local `db_version`, together with the columns of any row whose `cl` was repaired (each change for a row carries its `cl`, so peers refused them all). Peers that refused the originals, or have pulled past their version, receive them. These re-published columns are not in the count.
+- every repaired row is re-published as this database's own change at a new local `db_version`, together with the columns of any row whose `cl` was repaired (each change for a row carries its `cl`, so peers refused them all). Peers that refused the originals, or have pulled past their version, receive them. These re-published columns are not in the count;
+- when it repaired a clock row, it forgets every `crsql_received` range.
+
+The value a bad change replaced is gone from this database, but a peer that refused the change still holds it. After the repair, pull everything again: with the [Syncing Safely](#syncing-safely) rule that happens by itself, because the forgotten ranges make the next pulls ask every source for everything, and the honest value wins against the demoted one. A project that pulls by `crsql_db_versions` must pull everything once itself.
+
+Until that pull, an edit here would compete with the honest value by `col_version` (or `cl`), and either could win: the edit is lost, or it beats a value it never saw. So the repair records what it demoted in `crsql_repaired`, and local writes to it are refused until the project releases it:
+
+- a column whose `col_version` it demoted: an `UPDATE` that changes that column;
+- a row whose `cl` it repaired or forgot: any `INSERT`, `UPDATE` or `DELETE` of that row.
+
+Merges still reach them; that is how the honest values come back. After pulling from every peer, call:
+
+```sql
+SELECT crsql_release_repaired();  -- lets local writes reach them again; returns how many it released
+```
+
+A database with no peer that could hold an honest value calls it right after the repair.
+
+A demoted value may be one this database wrote itself, and peers hold it under this database's own site ID. So until the release, `crsql_received_through` of this database's own site returns 0, and the [Syncing Safely](#syncing-safely) rule pulls its own site from every peer again too. Meanwhile peers pulling this database's own site from it get nothing new: they ask up to that number.
+
+A hostile peer that keeps sending changes can put values back; stop syncing with it first. Then, on every replica, including those holding nothing bad:
+
+1. `SELECT crsql_repair_versions();`
+2. `DELETE FROM crsql_received;` A replica that never held the bad change may still have recorded another site's history from one that did, without the value the bad change had replaced. The repair forgets the ranges only where it repaired something.
+3. Pull from every peer by the [Syncing Safely](#syncing-safely) rule, then `SELECT crsql_release_repaired();`, and keep syncing.
+
+When a bad change replaced the only copy of an honest value, that value is gone, and replicas can disagree about the cell afterwards. A merge that brings a deleted row back keeps the row's older column values at `col_version` 0 under their old `db_version`, and the received rule never pulls a version it has recorded again, so such a leftover can stay on one replica. Honest syncing does not hit this: a local insert writes every column above 0, so those leftovers always lose.
 
 A repair that fails part way undoes all of it and leaves the transaction as it found it.
 
-A repaired `col_version` still beats smaller ones, so a value that won with a huge version keeps winning: the repair restores sync, not the value before the bad change.
+### Syncing Safely
+
+`crsql_db_versions` holds the highest `db_version` merged from each site, gaps or not. A project that pulls "each site's changes above what `crsql_db_versions` says I have" loses changes for good whenever a delivery skips some: files listed or fetched out of order, a download or batch that applied only part of its changes, or a `LIMIT` page that ended in the middle of one transaction's changes.
+
+`crsql_received` records instead the ranges of each site's history a project has applied, and `crsql_received_through(site)` is how far that history is complete. The rule:
+
+1. Turn on `merge-equal-values` on every replica, once: `SELECT crsql_config_set('merge-equal-values', 1)`. Two replicas that make the same change (insert the same row) tie; with it on, every replica gives the tie the higher site ID, so a replica pulling through relays gets it under that site. `crsql_received` refuses to record without it.
+2. For each site a source knows (`SELECT site_id FROM crsql_site_id` on the source), read in one read transaction on the source:
+   - `after` = `crsql_received_through(site)` on the destination;
+   - `upto` = `crsql_received_through(site)` on the source. To page, lower it: `upto = min(upto, after + n)`. Page by whole versions, never by rows. For the destination's own site, there is no `upto` (see below);
+   - the changes: `SELECT * FROM crsql_changes WHERE site_id = ? AND db_version > after AND db_version <= upto`.
+3. On the destination, in one transaction: apply the changes, then `SELECT crsql_received(site, after, upto)`. Never record a range you did not apply completely (a short file, an interrupted batch); just don't record it, and the next pull asks for it again. A source behind this database (`upto <= after`) has nothing to add, and recording its range changes nothing.
+
+```sql
+-- on the source, in one read transaction, for each site
+SELECT crsql_received_through(:site);                       -- :upto
+SELECT * FROM crsql_changes
+ WHERE site_id = :site AND db_version > :after AND db_version <= :upto;
+
+-- on the destination
+BEGIN;
+INSERT INTO crsql_changes VALUES (...);                     -- every change pulled
+SELECT crsql_received(:site, :after, :upto);
+COMMIT;
+```
+
+The source's number covers everything that site wrote up to it. A change the source no longer holds was overwritten by a later one, and the later one comes with the pull, so the rule holds through relays. Ranges that arrive out of order are kept and join up once the gap between them is filled. With files in a bucket, each file carries the ranges it covers: a replica uploading its own changes since its last upload covers `(last upload, crsql_db_version()]` of its own site; a snapshot of everything a replica holds covers `(0, crsql_received_through(site)]` for each site it knows.
+
+Pull this database's own site too, whole: every change above `crsql_received_through` of its own site, with no `upto` and no pages. `crsql_received` does not record a database's own site, so the source's number does not bound this pull.
+
+- Normally that number is this database's `db_version`, and a source returns rows only if a copy of this database got ahead of it. The merge refuses them with the copy error below.
+- After a repair the number is 0 until the release. The pull then brings back the values this database wrote that the repair demoted, from any peer that holds them, including one that repaired too.
+- A copy that wrote as many versions shows up only when this database pulls its own site from version 0 (see [Copies of a Database](#copies-of-a-database)).
+
+`db_version` filters on `crsql_changes` search the clock tables' `(site_id, db_version)` index once per site, whether or not the query names a site, so pulls of everything above a version (`db_version > ?`, or `site_id IS NOT crsql_site_id() AND db_version > ?`) cost about what per-site pulls cost, not a scan of the whole history.
+
+### Copies of a Database
+
+A restored backup, a phone moved by copying files, or a `.db` file kept in a file-sync service is a second database with the same site ID. The two write different changes under the same `(site_id, db_version)`, and a peer that holds one never pulls the other.
+
+A merge refuses a change from this database's own site ID that it cannot have written, with an error that says `another database shares this site_id`:
+
+- one at a `db_version` past its own. Pulls by the [Syncing Safely](#syncing-safely) rule find a copy that got ahead this way;
+- one for a live row it has no record of. A copy that wrote as many versions as the original, adding rows, is found this way, but only when this database pulls its own site from version 0 (`SELECT * FROM crsql_changes WHERE site_id = <this database's site ID>` on a source, applied here); do that now and then, and after restoring any database. A delete is let through, as a reaper may have removed a long-deleted row's key.
+
+A copy that only changed rows both databases had, at the same `db_version`s, cannot be told from the original's own changes coming back: honest merges change a database's record of its own writes (a tie, a migration's backfill), so the extension does not compare them. Resite a restored database before it syncs, and it never happens. `crsql_resite()` then:
+
+- gives this database a new random site ID, above the old one, and re-publishes everything it wrote under it, at versions 1..k in their old order. With `merge-equal-values` a tie goes to the higher site ID, so a peer that holds one of these changes under the old site ID takes the new label, and serves the change under the site ID whose history is still complete;
+- forgets the old site ID's `crsql_db_versions` entry and `crsql_received` ranges, so the next pulls bring in what the other database wrote under it;
+- leaves the changes it merged from other sites as they are.
+
+Other connections to the same file pick the new site ID up on their next write, merge or `crsql_site_id()` call. `crsql_resite()` refuses inside a transaction that already wrote, and while the database holds versions out of range (repair first).
+
+The rules:
+
+- run `crsql_resite()` on a restored backup or a copied file before it syncs for the first time;
+- on the copy error, run it on the database that got the error, and on the other database too if it wrote since the copy was made;
+- never sync the `.db` file itself through a file-sync service.
+
+A database whose own changes reached `db_version` 2^62 can write again after `crsql_resite()`, which renumbers its versions from 1.
 
 ### Schema Alter Functions
 
@@ -305,6 +405,9 @@ A repaired `col_version` still beats smaller ones, so a value that won with a hu
 ### Global Tables
 
 - **`crsql_db_versions`** — Per-site db_version tracking
+- **`crsql_received`** — Per-site ranges of changes applied, `(site_id, after, through)`; see [Syncing Safely](#syncing-safely)
+- **`crsql_repaired`** — The columns and rows `crsql_repair_versions()` demoted, `(tbl, pks, col_name)` with the row's packed primary key, closed to local writes until `crsql_release_repaired()`. They hold through `crsql_as_table` and `crsql_as_crr`; a `crsql_commit_alter` that changes the primary key drops them with the table's history
+- **`crsql_set_aside`** — The clock rows, with their values, that `crsql_as_table` kept of a table, until `crsql_as_crr` puts them back
 - **`crsql_master`** — Extension metadata and config key-value store
 - **`crsql_tracked_peers`** — Peer tracking table (site_id, version, seq, tag, event). Created by the extension but bookkeeping is expected to be handled by the application.
 

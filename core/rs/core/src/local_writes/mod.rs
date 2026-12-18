@@ -9,7 +9,7 @@ use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
 use sqlite::sqlite3;
-use sqlite::{Context, ManagedStmt, Value};
+use sqlite::{Connection, Context, ManagedStmt, Value};
 use sqlite_nostd::ResultCode;
 use sqlite_nostd::{self as sqlite, changes64};
 
@@ -61,6 +61,28 @@ where
     };
 
     f(table_info, values, ext_data)
+}
+
+/// step_trigger_stmt for a statement whose error message matters to the
+/// caller, such as the one crsql_internal_at_ceiling raises: the error is
+/// SQLite's message.
+fn step_trigger_stmt_reporting(db: *mut sqlite3, stmt: &ManagedStmt) -> Result<ResultCode, String> {
+    match stmt.step() {
+        Ok(ResultCode::DONE) => {
+            reset_cached_stmt(stmt.stmt)
+                .map_err(|_e| "done -- unable to reset cached trigger stmt")?;
+            Ok(ResultCode::OK)
+        }
+        Ok(code) | Err(code) => {
+            let message = db.errmsg().unwrap_or_default();
+            let _ = reset_cached_stmt(stmt.stmt);
+            Err(if message.is_empty() {
+                format!("unexpected result code from tigger_stmt.step: {}", code)
+            } else {
+                message
+            })
+        }
+    }
 }
 
 fn step_trigger_stmt(stmt: &ManagedStmt) -> Result<ResultCode, String> {
@@ -119,14 +141,14 @@ fn mark_new_pk_row_created(
 /// A causal length a local write produced. Peers refuse a cl above
 /// MAX_MERGED_VERSION, so a write that would produce one (only possible when a
 /// peer sent a cl at the ceiling) is refused here instead; the statement's
-/// changes are rolled back with it. A col_version stays at the ceiling
-/// instead (see get_update_clock_stmt), but a cl can't: its parity says
-/// whether the row is alive.
+/// changes are rolled back with it. An edit of a col_version at the ceiling
+/// is refused the same way (see get_update_clock_stmt).
 pub(crate) fn cl_within_ceiling(cl: i64) -> Result<i64, String> {
     if cl > crate::consts::MAX_MERGED_VERSION {
         return Err(alloc::format!(
-            "crsql: this row's causal length would pass {}, the most peers accept; \
-             a peer sent one at that ceiling, and the row can't be deleted or re-inserted again",
+            "crsql: this row's causal length would pass {}, the most peers accept: a peer \
+             sent one at that ceiling. Run crsql_repair_versions() on every replica that \
+             holds it to bring the row back",
             crate::consts::MAX_MERGED_VERSION
         ));
     }
@@ -169,7 +191,7 @@ fn mark_locally_inserted(
             .and_then(|_| update_clock_stmt.bind_text(5, &col.name, sqlite::Destructor::STATIC))
             .map_err(|_| "failed binding to update_clock_stmt")?;
 
-        step_trigger_stmt(update_clock_stmt)?;
+        step_trigger_stmt_reporting(db, update_clock_stmt)?;
 
         if changes64(db) == 0 {
             // keep last seq to reuse
@@ -274,7 +296,7 @@ fn mark_locally_updated(
         .and_then(|_| update_clock_stmt.bind_text(5, &col_info.name, sqlite::Destructor::STATIC))
         .map_err(|_| "failed binding to update_clock_stmt")?;
 
-    step_trigger_stmt(update_clock_stmt)?;
+    step_trigger_stmt_reporting(db, update_clock_stmt)?;
 
     if changes64(db) == 0 {
         let insert_clock_stmt_ref = tbl_info

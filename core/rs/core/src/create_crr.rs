@@ -56,6 +56,7 @@ pub fn create_crr(
     let table_info = pull_table_info(db, table, err)?;
 
     create_clock_table(db, &table_info, err)?;
+    crate::set_aside::restore(db, &table_info)?;
     remove_crr_triggers_if_exist(db, table)?;
     create_triggers(db, &table_info, err)?;
 

@@ -50,6 +50,7 @@ pub struct TableInfo {
     local_cl_stmt: RefCell<Option<ManagedStmt>>,
     col_version_stmt: RefCell<Option<ManagedStmt>>,
     col_site_id_stmt: RefCell<Option<ManagedStmt>>,
+    repaired_stmt: RefCell<Option<ManagedStmt>>,
     merge_pk_only_insert_stmt: RefCell<Option<ManagedStmt>>,
     merge_delete_stmt: RefCell<Option<ManagedStmt>>,
     merge_delete_drop_clocks_stmt: RefCell<Option<ManagedStmt>>,
@@ -402,6 +403,23 @@ impl TableInfo {
         Ok(self.col_site_id_stmt.try_borrow()?)
     }
 
+    /// The columns (or the delete sentinel, for the whole row) of a key that
+    /// crsql_repair_versions() marked; see repaired.rs.
+    pub fn get_repaired_stmt(
+        &self,
+        db: *mut sqlite3,
+    ) -> Result<Ref<Option<ManagedStmt>>, ResultCode> {
+        if self.repaired_stmt.try_borrow()?.is_none() {
+            let sql = format!(
+                "SELECT col_name FROM crsql_repaired WHERE tbl = '{tbl}' AND pks = ?",
+                tbl = self.tbl_name.replace('\'', "''"),
+            );
+            let ret = db.prepare_v3(&sql, sqlite::PREPARE_PERSISTENT)?;
+            *self.repaired_stmt.try_borrow_mut()? = Some(ret);
+        }
+        Ok(self.repaired_stmt.try_borrow()?)
+    }
+
     pub fn get_merge_pk_only_insert_stmt(
         &self,
         db: *mut sqlite3,
@@ -519,13 +537,13 @@ impl TableInfo {
                 key = ?,
                 db_version = ?,
                 seq = ?,
-                col_version = min(col_version + 1, {max}),
+                col_version = {next_col_version},
                 site_id = 0,
                 ts = ?
             WHERE
                 key = ? AND col_name = ?",
                 table_name = crate::util::escape_ident(&self.tbl_name),
-                max = crate::consts::MAX_MERGED_VERSION,
+                next_col_version = next_col_version(),
             );
             let ret = db.prepare_v3(&sql, sqlite::PREPARE_PERSISTENT)?;
             *self.move_non_pk_col_stmt.try_borrow_mut()? = Some(ret);
@@ -636,14 +654,14 @@ impl TableInfo {
             let sql = format!(
                 "UPDATE \"{table_name}__crsql_clock\"
                 SET
-                    col_version = min(col_version + 1, {max}),
+                    col_version = {next_col_version},
                     db_version = ?,
                     seq = ?,
                     site_id = 0,
                     ts = ?
                 WHERE key = ? AND col_name = ?;",
                 table_name = crate::util::escape_ident(&self.tbl_name),
-                max = crate::consts::MAX_MERGED_VERSION,
+                next_col_version = next_col_version(),
             );
             let ret = db.prepare_v3(&sql, sqlite::PREPARE_PERSISTENT)?;
             *self.update_clock_stmt.try_borrow_mut()? = Some(ret);
@@ -714,6 +732,8 @@ impl TableInfo {
         stmt.take();
         let mut stmt = self.col_site_id_stmt.try_borrow_mut()?;
         stmt.take();
+        let mut stmt = self.repaired_stmt.try_borrow_mut()?;
+        stmt.take();
         let mut stmt = self.merge_pk_only_insert_stmt.try_borrow_mut()?;
         stmt.take();
         let mut stmt = self.merge_delete_stmt.try_borrow_mut()?;
@@ -759,6 +779,18 @@ impl Drop for TableInfo {
         // we'll leak rather than panic
         let _ = self.clear_stmts();
     }
+}
+
+/// A local edit's col_version: one more than the column's. At the ceiling
+/// peers would refuse one more, and staying there would tie with the value a
+/// hostile peer put there and could lose to it, so the edit is refused with a
+/// message (crsql_internal_at_ceiling raises it) until crsql_repair_versions
+/// demotes the column.
+fn next_col_version() -> String {
+    format!(
+        "CASE WHEN col_version >= {max} THEN crsql_internal_at_ceiling(col_name) ELSE col_version + 1 END",
+        max = crate::consts::MAX_MERGED_VERSION
+    )
 }
 
 pub struct ColumnInfo {
@@ -1092,6 +1124,7 @@ pub fn pull_table_info(
         local_cl_stmt: RefCell::new(None),
         col_version_stmt: RefCell::new(None),
         col_site_id_stmt: RefCell::new(None),
+        repaired_stmt: RefCell::new(None),
 
         select_key_stmt: RefCell::new(None),
         insert_key_stmt: RefCell::new(None),

@@ -63,6 +63,8 @@ unsafe fn compact_post_alter(
     drop(stmt);
 
     if pk_diff > 0 {
+        // The rows' identities change: the repair's marks name old ones.
+        crate::repaired::forget_table(db, tbl_name_str)?;
         // drop the clock table so we can re-create it
         db.exec_safe(&format!(
             "DROP TABLE \"{table_name}__crsql_clock\";
