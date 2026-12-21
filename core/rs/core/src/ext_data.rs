@@ -4,6 +4,7 @@ use alloc::vec;
 use core::ffi::c_int;
 use core::ptr::null_mut;
 
+use alloc::format;
 use alloc::string::String;
 use sqlite::{sqlite3, Connection, Context, ResultCode, Stmt};
 use sqlite_nostd as sqlite;
@@ -44,7 +45,8 @@ pub fn refresh_connection_state_if_needed(
     if rc == 0 && unsafe { (*ext_data).dbVersion } != -1 {
         return Ok(());
     }
-    let result = crate::db_version::reload_db_version(db, ext_data)
+    let result = reload_site_id(db, ext_data)
+        .and_then(|_| crate::db_version::reload_db_version(db, ext_data))
         .map(|_| ())
         .and_then(|_| crate::config::reload_connection_config(db, ext_data));
     if result.is_err() {
@@ -54,6 +56,31 @@ pub fn refresh_connection_state_if_needed(
         }
     }
     result
+}
+
+/// crsql_resite on another connection, or one this connection rolled back,
+/// changes the site_id crsql_site_id holds at ordinal 0. Reads it into the
+/// connection's copy, dropping the merge caches when it changed.
+fn reload_site_id(db: *mut sqlite3, ext_data: *mut crsql_ExtData) -> Result<(), String> {
+    let stmt = db
+        .prepare_v2("SELECT site_id FROM crsql_site_id WHERE ordinal = 0")
+        .map_err(|rc| format!("failed to read the site_id: {}", rc))?;
+    match stmt.step() {
+        Ok(ResultCode::ROW) => {
+            let stored = stmt
+                .column_blob(0)
+                .map_err(|rc| format!("failed to read the site_id: {}", rc))?;
+            let len = crate::consts::SITE_ID_LEN as usize;
+            let current = unsafe { core::slice::from_raw_parts_mut((*ext_data).siteId, len) };
+            if stored.len() == len && stored != current {
+                current.copy_from_slice(stored);
+                unsafe { crate::commit::clear_merge_caches(ext_data) };
+            }
+            Ok(())
+        }
+        Ok(ResultCode::DONE) => Ok(()),
+        Ok(rc) | Err(rc) => Err(format!("failed to read the site_id: {}", rc)),
+    }
 }
 
 #[no_mangle]

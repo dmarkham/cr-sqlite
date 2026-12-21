@@ -103,7 +103,14 @@ fn changes_best_index(
         // idx bit mask
         match col {
             Some(CrsqlChangesColumn::DbVrsn) => idx_num |= 2,
-            Some(CrsqlChangesColumn::SiteId) => idx_num |= 4,
+            Some(CrsqlChangesColumn::SiteId) => {
+                idx_num |= 4;
+                if constraint.op == sqlite::INDEX_CONSTRAINT_EQ as u8
+                    || constraint.op == sqlite::INDEX_CONSTRAINT_IS as u8
+                {
+                    idx_num |= ONE_SITE;
+                }
+            }
             _ => {}
         }
     }
@@ -179,6 +186,10 @@ fn changes_best_index(
     Ok(ResultCode::OK)
 }
 
+/// idxNum bit: a site_id = ? (or IS ?) constraint names one site, so the
+/// clock tables' (site_id, db_version) index is searched for that site alone.
+pub const ONE_SITE: i32 = 8;
+
 fn constraint_is_usable(constraint: &sqlite::index_constraint) -> bool {
     if constraint.usable == 0 {
         return false;
@@ -235,7 +246,7 @@ fn get_operator_string(op: u8) -> Option<String> {
 #[no_mangle]
 pub unsafe extern "C" fn crsql_changes_filter(
     cursor: *mut sqlite::vtab_cursor,
-    _idx_num: c_int,
+    idx_num: c_int,
     idx_str: *const c_char,
     argc: c_int,
     argv: *mut *mut sqlite::value,
@@ -244,7 +255,7 @@ pub unsafe extern "C" fn crsql_changes_filter(
     let cursor = cursor.cast::<crsql_Changes_cursor>();
     let idx_str = unsafe { CStr::from_ptr(idx_str).to_str() };
     match idx_str {
-        Ok(idx_str) => match changes_filter(cursor, idx_str, args) {
+        Ok(idx_str) => match changes_filter(cursor, idx_num, idx_str, args) {
             Err(rc) | Ok(rc) => rc as c_int,
         },
         Err(_) => ResultCode::FORMAT as c_int,
@@ -253,6 +264,7 @@ pub unsafe extern "C" fn crsql_changes_filter(
 
 unsafe fn changes_filter(
     cursor: *mut crsql_Changes_cursor,
+    idx_num: c_int,
     idx_str: &str,
     args: &[*mut sqlite::value],
 ) -> Result<ResultCode, ResultCode> {
@@ -286,7 +298,11 @@ unsafe fn changes_filter(
         return Ok(ResultCode::OK);
     }
 
-    let sql = changes_union_query(&tbl_infos, idx_str)?;
+    // A db_version constraint that names no single site: search the
+    // (site_id, db_version) index once per known site instead of reading
+    // every clock row.
+    let per_site = idx_num & 2 == 2 && idx_num & ONE_SITE == 0;
+    let sql = changes_union_query(&tbl_infos, idx_str, per_site)?;
 
     let stmt = db.prepare_v2(&sql)?;
     for (i, arg) in args.iter().enumerate() {

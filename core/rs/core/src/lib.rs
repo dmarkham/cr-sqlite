@@ -36,7 +36,11 @@ pub mod pack_columns;
 #[cfg(not(feature = "test"))]
 mod pack_columns;
 mod pin;
+mod received;
 mod repair;
+mod repaired;
+mod resite;
+mod set_aside;
 mod sha;
 mod stmt_cache;
 #[cfg(feature = "test")]
@@ -113,6 +117,8 @@ pub extern "C" fn crsql_as_table(
 }
 
 fn crsql_as_table_impl(db: *mut sqlite::sqlite3, table: &str) -> Result<ResultCode, ResultCode> {
+    // Kept for crsql_as_crr, so the table's deleted rows stay deleted.
+    set_aside::set_aside(db, table)?;
     remove_crr_clock_table_if_exists(db, table)?;
     remove_crr_triggers_if_exist(db, table)
 }
@@ -137,6 +143,18 @@ pub extern "C" fn sqlite3_crsqlcore_init(
 
     let rc = crate::bootstrap::crsql_init_db_versions_table(db);
     if rc != ResultCode::OK as c_int {
+        return null_mut();
+    }
+
+    if received::create_table(db).is_err() {
+        return null_mut();
+    }
+
+    if set_aside::create_table(db).is_err() {
+        return null_mut();
+    }
+
+    if repaired::create_table(db).is_err() {
         return null_mut();
     }
 
@@ -226,6 +244,24 @@ pub extern "C" fn sqlite3_crsqlcore_init(
             sqlite::UTF8 | sqlite::INNOCUOUS,
             Some(sync_bit_ptr as *mut c_void),
             Some(x_crsql_sync_bit),
+            None,
+            None,
+            None,
+        )
+        .unwrap_or(sqlite::ResultCode::ERROR);
+    if rc != ResultCode::OK {
+        return init_failed(db, false);
+    }
+
+    // Raised by a local edit of a column at the ceiling (see
+    // tableinfo::next_col_version); always an error.
+    let rc = db
+        .create_function_v2(
+            "crsql_internal_at_ceiling",
+            1,
+            sqlite::UTF8 | sqlite::INNOCUOUS,
+            None,
+            Some(x_crsql_internal_at_ceiling),
             None,
             None,
             None,
@@ -548,6 +584,70 @@ pub extern "C" fn sqlite3_crsqlcore_init(
 
     let rc = db
         .create_function_v2(
+            "crsql_resite",
+            0,
+            sqlite::UTF8 | sqlite::DIRECTONLY,
+            Some(ext_data as *mut c_void),
+            Some(x_crsql_resite),
+            None,
+            None,
+            None,
+        )
+        .unwrap_or(ResultCode::ERROR);
+    if rc != ResultCode::OK {
+        return init_failed_with_ext_data(db, ext_data);
+    }
+
+    let rc = db
+        .create_function_v2(
+            "crsql_release_repaired",
+            0,
+            sqlite::UTF8 | sqlite::DIRECTONLY,
+            Some(ext_data as *mut c_void),
+            Some(x_crsql_release_repaired),
+            None,
+            None,
+            None,
+        )
+        .unwrap_or(ResultCode::ERROR);
+    if rc != ResultCode::OK {
+        return init_failed_with_ext_data(db, ext_data);
+    }
+
+    let rc = db
+        .create_function_v2(
+            "crsql_received",
+            3,
+            sqlite::UTF8 | sqlite::DIRECTONLY,
+            Some(ext_data as *mut c_void),
+            Some(x_crsql_received),
+            None,
+            None,
+            None,
+        )
+        .unwrap_or(ResultCode::ERROR);
+    if rc != ResultCode::OK {
+        return init_failed_with_ext_data(db, ext_data);
+    }
+
+    let rc = db
+        .create_function_v2(
+            "crsql_received_through",
+            1,
+            sqlite::UTF8 | sqlite::DIRECTONLY,
+            Some(ext_data as *mut c_void),
+            Some(x_crsql_received_through),
+            None,
+            None,
+            None,
+        )
+        .unwrap_or(ResultCode::ERROR);
+    if rc != ResultCode::OK {
+        return init_failed_with_ext_data(db, ext_data);
+    }
+
+    let rc = db
+        .create_function_v2(
             "crsql_check_versions",
             0,
             sqlite::UTF8 | sqlite::DIRECTONLY,
@@ -759,6 +859,10 @@ const EXT_DATA_FUNCTIONS: &[(&str, c_int)] = &[
     ("crsql_cache_db_version", 1),
     ("crsql_test_mark_init_failed", 0),
     ("crsql_set_db_version", -1),
+    ("crsql_resite", 0),
+    ("crsql_release_repaired", 0),
+    ("crsql_received", 3),
+    ("crsql_received_through", 1),
     ("crsql_check_versions", 0),
     ("crsql_repair_versions", 0),
     ("crsql_get_ts", -1),
@@ -780,6 +884,7 @@ const CORE_FUNCTIONS: &[(&str, c_int)] = &[
     ("crsql_pack_columns", -1),
     ("crsql_internal_sync_bit", 0),
     ("crsql_internal_sync_bit", 1),
+    ("crsql_internal_at_ceiling", 1),
     ("crsql_sha", 0),
     ("crsql_version", 0),
 ];
@@ -853,6 +958,11 @@ unsafe extern "C" fn x_crsql_site_id(
         return;
     }
     let ext_data = ctx.user_data() as *mut c::crsql_ExtData;
+    // crsql_resite on another connection may have changed it.
+    if let Err(message) = ext_data::refresh_connection_state_if_needed(ctx.db_handle(), ext_data) {
+        ctx.result_error(&message);
+        return;
+    }
     let site_id = (*ext_data).siteId;
     sqlite::result_blob(ctx, site_id, consts::SITE_ID_LEN, Destructor::STATIC);
 }
@@ -1453,6 +1563,88 @@ unsafe extern "C" fn x_crsql_set_db_version(
     ctx.result_text_static("OK");
 }
 
+/// `SELECT crsql_resite()`: gives this database a new site_id and returns it.
+/// See resite.rs.
+unsafe extern "C" fn x_crsql_resite(
+    ctx: *mut sqlite::context,
+    _argc: i32,
+    _argv: *mut *mut sqlite::value,
+) {
+    if reject_if_init_failed(ctx) {
+        return;
+    }
+    let ext_data = ctx.user_data() as *mut c::crsql_ExtData;
+    match resite::resite(ctx.db_handle(), ext_data) {
+        Ok(new) => ctx.result_blob_transient(&new),
+        Err(m) => ctx.result_error(&format!("crsql_resite: {}", m)),
+    }
+}
+
+/// `SELECT crsql_release_repaired()`: lets local writes reach what
+/// crsql_repair_versions() demoted again, once the project has pulled from
+/// its peers. Returns how many columns and rows it released. See repaired.rs.
+unsafe extern "C" fn x_crsql_release_repaired(
+    ctx: *mut sqlite::context,
+    _argc: i32,
+    _argv: *mut *mut sqlite::value,
+) {
+    if reject_if_init_failed(ctx) {
+        return;
+    }
+    match repaired::release(ctx.db_handle()) {
+        Ok(n) => ctx.result_int64(n),
+        Err(m) => ctx.result_error(&format!("crsql_release_repaired: {}", m)),
+    }
+}
+
+/// `SELECT crsql_received(site_id, after, through)`: records, in the
+/// transaction that applied them, that every change `site_id` wrote with a
+/// db_version in (after, through] has been applied. Returns the new
+/// crsql_received_through for that site. See received.rs.
+unsafe extern "C" fn x_crsql_received(
+    ctx: *mut sqlite::context,
+    argc: i32,
+    argv: *mut *mut sqlite::value,
+) {
+    if reject_if_init_failed(ctx) {
+        return;
+    }
+    let args = sqlite::args!(argc, argv);
+    let parsed = changes_vtab_write::merged_site_id(&args[0]).and_then(|site_id| {
+        let after = changes_vtab_write::merged_version(args[1], "after", 0)?;
+        let through = changes_vtab_write::merged_version(args[2], "through", 0)?;
+        Ok((site_id, after, through))
+    });
+    let ext_data = ctx.user_data() as *mut c::crsql_ExtData;
+    match parsed.and_then(|(site_id, after, through)| {
+        received::record_received(ctx.db_handle(), ext_data, site_id, after, through)
+    }) {
+        Ok(n) => ctx.result_int64(n),
+        Err(m) => ctx.result_error(&format!("crsql_received: {}", m)),
+    }
+}
+
+/// `SELECT crsql_received_through(site_id)`: the end of the run of that
+/// site's changes received with no gaps from version 1 (this database's
+/// db_version for its own site).
+unsafe extern "C" fn x_crsql_received_through(
+    ctx: *mut sqlite::context,
+    argc: i32,
+    argv: *mut *mut sqlite::value,
+) {
+    if reject_if_init_failed(ctx) {
+        return;
+    }
+    let args = sqlite::args!(argc, argv);
+    let ext_data = ctx.user_data() as *mut c::crsql_ExtData;
+    match changes_vtab_write::merged_site_id(&args[0])
+        .and_then(|site_id| received::received_through(ctx.db_handle(), ext_data, site_id))
+    {
+        Ok(n) => ctx.result_int64(n),
+        Err(m) => ctx.result_error(&format!("crsql_received_through: {}", m)),
+    }
+}
+
 /// `SELECT crsql_check_versions()`: how many clock rows and crsql_db_versions
 /// rows hold a version outside what merges accept. Changes nothing.
 unsafe extern "C" fn x_crsql_check_versions(
@@ -1538,6 +1730,21 @@ unsafe extern "C" fn x_free_connection_ext_data(data: *mut c_void) {
 
 pub unsafe extern "C" fn crsql_sqlite_free(ptr: *mut c_void) {
     sqlite::free(ptr);
+}
+
+unsafe extern "C" fn x_crsql_internal_at_ceiling(
+    ctx: *mut sqlite::context,
+    argc: i32,
+    argv: *mut *mut sqlite::value,
+) {
+    let args = sqlite::args!(argc, argv);
+    ctx.result_error(&format!(
+        "crsql: column {} of this row is at {}, the most peers accept: a peer sent a \
+         version at that ceiling, and an edit would tie with it or pass it. Run \
+         crsql_repair_versions() on every replica that holds it",
+        args[0].text(),
+        consts::MAX_MERGED_VERSION
+    ));
 }
 
 unsafe extern "C" fn x_crsql_sync_bit(

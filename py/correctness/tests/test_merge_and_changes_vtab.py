@@ -367,11 +367,11 @@ def test_merge_accepts_versions_in_range(field, ok):
 
 
 def test_largest_merged_versions_leave_the_row_writable():
-    """Near the ceiling local writes still work: the column updates (its
-    col_version stays at 2^62) and the row deletes and comes back."""
+    """Near the ceiling local writes still work: a column one below 2^62
+    updates to 2^62, and the row deletes and comes back."""
     c = range_node()
     top_odd_cl = MAX_MERGED_VERSION - 3
-    merge(c, ('t', PK_1, 'v', 'x', MAX_MERGED_VERSION, MAX_MERGED_VERSION, SITE_1, top_odd_cl, 0, '0'))
+    merge(c, ('t', PK_1, 'v', 'x', MAX_MERGED_VERSION - 1, MAX_MERGED_VERSION, SITE_1, top_odd_cl, 0, '0'))
     c.commit()
     c.execute("UPDATE t SET v = 'local' WHERE id = 1")
     c.commit()
